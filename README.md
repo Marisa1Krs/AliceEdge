@@ -228,6 +228,12 @@ search-engine/
 
 > `snake_case`（如 `encode_single`、`find_config_file`）属于早期写法，已在 2026-11 统一改为驼峰。
 > 新增代码请遵循上表，不要混用。
+>
+> **唯一例外：[`include/WordPieceTokenizer.hpp`](include/WordPieceTokenizer.hpp)**
+> 这个文件是从 GitHub 上游原封不动引入的第三方实现，内部保留上游的 `snake_case`
+> （`tokenize_full`、`wordpiece_tokenize` 等），目的是将来上游更新时能直接 diff。
+> 项目只通过 `tokenize_full()` 一个入口使用它，耦合面很小。
+> 如果你看到这个文件里有下划线命名，那是**有意为之**，不是漏改。
 
 ### 注释
 

@@ -5,6 +5,27 @@
  * @file WordPieceTokenizer.hpp
  * @brief 基于 BERT WordPiece 算法的 Header-Only 分词器库（纯 UTF-8 实现）
  *
+ * @note 来源与维护约定（重要，改之前先读这一段）
+ *
+ *   1) 本文件是从 GitHub 上游<b>原封不动引入</b>的第三方实现，不是本项目自研代码。
+ *      上游项目地址与引入版本请在首次引入时补在这里（便于日后升级比对）：
+ *          upstream: <填写 GitHub 仓库地址>
+ *          version : <填写 commit 或 tag>
+ *
+ *   2) 因此本文件<b>保留上游的 snake_case 命名</b>（pad_chinese_chars、
+ *      wordpiece_tokenize、utf8_char_length、get_word_index 等），
+ *      <b>不跟随本项目「函数一律小驼峰」的规范</b>。
+ *      这么做的好处：将来上游发新版时可以直接 diff，改动量一目了然。
+ *      如果想统一命名，代价是以后每次升级都要人工过一遍重命名 —— 不推荐。
+ *
+ *   3) 本项目只通过一个入口使用它：tokenize_full()（见 src/InferEngine.cpp）。
+ *      也就是说这个文件的耦合面只有 1 个函数，内部实现怎么命名都不影响项目代码。
+ *
+ *   4) 如果确实需要本地修改，请在此登记，避免下次升级时被覆盖：
+ *          日期        改动点                          原因
+ *          ----------  ------------------------------  --------------------------
+ *          （暂无）
+ *
  * 该库实现了完整的 BERT WordPiece 分词流程，包括：
  * - 中文汉字自动加空格（pad_chinese_chars）
  * - 标点符号分割（run_split_on_punctuation）
