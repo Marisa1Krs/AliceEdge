@@ -227,7 +227,20 @@ public:
      *   - IVF 加速：先看 100 个组找最近 → 再看最近 5 个组里的 ~500 篇
      *   - 大约快 16 倍
      */
-    json find(const string& query, int topK = -1);  // -1 表示返回全部结果
+    /**
+     * @brief 语义搜索：返回与查询最像的前 topK 条
+     * @param query 查询词（UTF-8）
+     * @param topK  返回条数，默认 10
+     *
+     * 【为什么默认值从 -1 改成 10】
+     *   原来的默认值是 -1，含义是「返回全部候选」。代价很实在：
+     *     - 命中候选 600 ~ 1200 条，响应体 185 ~ 357 KB；
+     *     - phase2 要把这一千多条 title/url/content 从 SQLite 读出来，多花 14 ms；
+     *     - 而用户只会看前 10 条。
+     *   实测：topK=10 时 phase2 只要 0.08 ms，响应体缩小到几 KB。
+     *   如果确实需要全部结果（比如导出），显式传 -1 即可，行为不变。
+     */
+    json find(const string& query, int topK = 10);
 
     /**
      * @brief 词语推荐：查一个词，推荐跟它相关的词

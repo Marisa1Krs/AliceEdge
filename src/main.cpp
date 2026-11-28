@@ -168,7 +168,11 @@ void handleHttpRequest(const string& path, const string& query, shared_ptr<TcpCo
     if (path == "/search" || path == "/semantic") {
         // 语义搜索（BERT 向量检索）
         if (!query.empty()) {
-            msgJson = SemanticIndexer::getPtr()->find(query);
+            // 只取前 10 条。
+            // 原先这里不传 topK，等于 -1（返回全部候选）：实测一次返回 600~1200 条、
+            // 响应体 185~357 KB，而 phase2 取这些正文要花约 14 ms。
+            // 改成 10 之后响应体降到几 KB，phase2 降到 0.08 ms。
+            msgJson = SemanticIndexer::getPtr()->find(query, 10);
         } else {
             msgJson["error"] = "请提供搜索关键词，例如 GET /search?q=关键词";
         }

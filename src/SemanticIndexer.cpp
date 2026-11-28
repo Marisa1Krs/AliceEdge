@@ -486,6 +486,29 @@ void SemanticIndexer::buildIndex() {
 // 语义搜索：输入查询词，返回最像的 topK 篇文章
 // ============================================================
 
+/**
+ * @brief 检索结果的排序规则（相似度降序）
+ *
+ * 为什么不能只写 a.first > b.first：
+ *   库里同一个新闻常常有多个转载版本，它们的 query 向量几乎一样，
+ *   点积出来的 float 分数会「完全相等」。此时 std::sort / std::partial_sort
+ *   都不保证并列元素之间的相对顺序，于是同一个查询两次返回的前 10 条，
+ *   内容相同但顺序会跳（实测确实会）。
+ *
+ *   加一条兜底规则：分数相同时按 docId 升序。
+ *   这样同一个查询、同一份数据，返回顺序永远一致，方便测试和对比。
+ */
+static bool score_desc_then_id_asc(const std::pair<float, int>& left,
+                                   const std::pair<float, int>& right)
+{
+    // 分数不同：分数高的排前面
+    if (left.first != right.first) {
+        return left.first > right.first;
+    }
+    // 分数相同：docId 小的排前面（只是为了稳定，没有业务含义）
+    return left.second < right.second;
+}
+
 json SemanticIndexer::find(const string& query, int topK) {
     json ans = json::array();
 
@@ -579,16 +602,10 @@ json SemanticIndexer::find(const string& query, int topK) {
     int nReturn = (topK < 0 || topK >= nTotal) ? nTotal : topK;
 
     if (nReturn >= nTotal) {
-        std::sort(scoredIds.begin(), scoredIds.end(),
-            [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
-                return a.first > b.first;
-            });
+        std::sort(scoredIds.begin(), scoredIds.end(), score_desc_then_id_asc);
     } else {
         std::partial_sort(scoredIds.begin(), scoredIds.begin() + nReturn,
-            scoredIds.end(),
-            [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
-                return a.first > b.first;
-            });
+            scoredIds.end(), score_desc_then_id_asc);
     }
 
     // ---- 5. 第二阶段 SQL：只取前 topK 篇的完整数据 (title, url, content) ----
