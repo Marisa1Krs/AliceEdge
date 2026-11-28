@@ -48,7 +48,8 @@ public:
     // ============================================================
     // 搜索：找离查询词最近的 nprobe 个组
     // @param query   查询词的向量（dim 维）
-    // @param nprobe  想看最近的几个组（默认 1 个）
+    // @param nprobe  想看最近的几个组；本函数默认 1 个，
+    //                但 SemanticIndexer 调用时传的是 ivfNprobe_ = 5
     // @return 按距离从小到大排的 (组编号, 距离值) 列表
     // ============================================================
     std::vector<std::pair<int, float>> searchCentroids(

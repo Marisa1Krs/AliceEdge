@@ -4,7 +4,7 @@ taskQueue::taskQueue(int cap)
 :notEmpty()
 ,notFull()
 ,mx()
-,captain(cap > 0 ? cap : 4)
+,capacity(cap > 0 ? cap : 4)
 ,size(0)
 ,que()
 ,wakeUpFlag(1)
@@ -15,7 +15,7 @@ bool taskQueue::isEmpty(){
     return que.size()==0;
 }
 bool taskQueue::isFull(){
-    return que.size()==captain;
+    return que.size()==capacity;
 }
 void taskQueue::push(Elemtype elem){
     

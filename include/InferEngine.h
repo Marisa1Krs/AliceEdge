@@ -243,7 +243,7 @@ private:
     EnvPtr            env_{nullptr, {nullptr}};         ///< ORT 环境
     SessionOptionsPtr sess_opts_{nullptr, {nullptr}};  ///< Session 选项
     MemoryInfoPtr     mem_info_{nullptr,  {nullptr}};  ///< CPU 内存信息
-    SessionPtr        session_{nullptr, {nullptr}};     ///< 全局共享的 ONNX Session（单线程使用）
+    SessionPtr        session_{nullptr, {nullptr}};     ///< ONNX Session，由 inferMutex_ 串行化访问
 
     WordPieceTokenizer tokenizer_;                     ///< WordPiece 分词器
 

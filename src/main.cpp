@@ -30,10 +30,10 @@ volatile bool g_serverReady = false;
 string g_staticHtmlContent;
 
 // 语义搜索默认返回条数，启动时从 config/serch.conf 的 searchTopK 读取
-//   N > 0  : 返回前 N 条
-//   -1     : 返回全部候选（响应体会到 185~357 KB，慎用）
+//   N > 0  : 返回前 N 条（默认 200，检索结果要够多才方便客户端二次排序/分页）
+//   -1     : 返回全部候选（响应体会到 185~357 KB）
 // 客户端可以用 URL 参数 ?topk=N 覆盖单次请求
-int g_searchTopK = 20;
+int g_searchTopK = 200;
 
 namespace fs = std::filesystem;
 using std::cout;
@@ -195,7 +195,7 @@ void handleHttpRequest(const string& path, const string& query, int topK,
         // 语义搜索（BERT 向量检索）
         if (!query.empty()) {
             // 返回条数由 topK 决定，来源有两个（后者优先）：
-            //   1) 配置文件 searchTopK（默认 20）
+            //   1) 配置文件 searchTopK（默认 200）
             //   2) URL 参数 ?topk=N（N 为正数，或 -1 表示返回全部候选）
             //
             // 为什么不写死数字：写死 10 会让调用方拿不到更多结果；
@@ -321,9 +321,9 @@ static bool fileCanOpen(const string& path)
 /**
  * @brief 取出一个路径里"目录"的部分
  *
- * 例如 "./build/server"                        → "./build"
- *      "/home/marisa/code1/AliceEdge/build/server" → "/home/marisa/code1/AliceEdge/build"
- *      "server"（没有斜杠）                      → "."
+ * 例如 "./build/server"        → "./build"
+ *      "/opt/app/build/server"  → "/opt/app/build"
+ *      "server"（没有斜杠）      → "."
  */
 static string dirnameOf(const string& path)
 {
@@ -427,10 +427,11 @@ int main(int argc, char* argv[])
         std::cerr << "    3. ../config/serch.conf" << std::endl;
         std::cerr << "    4. <可执行文件所在目录>/../config/serch.conf" << std::endl;
         std::cerr << "  解决办法（任选一个）：" << std::endl;
-        std::cerr << "    a) 回到仓库根目录再启动："
-                  << "cd /home/marisa/code1/AliceEdge && ./build/server" << std::endl;
-        std::cerr << "    b) 直接给出配置文件的绝对路径："
-                  << "./server /home/marisa/code1/AliceEdge/config/serch.conf" << std::endl;
+        std::cerr << "    a) 先切到仓库根目录（含 config/ 的那一层）再启动：" << std::endl;
+        std::cerr << "       cd <仓库根目录> && ./build/server" << std::endl;
+        std::cerr << "    b) 直接给出配置文件的绝对路径：" << std::endl;
+        std::cerr << "       ./server <仓库根目录>/config/serch.conf" << std::endl;
+        std::cerr << "  当前工作目录：" << fs::current_path().string() << std::endl;
         return 1;
     }
 
@@ -439,8 +440,8 @@ int main(int argc, char* argv[])
     // 所以 projectRoot = 配置文件的绝对路径 的父目录 的父目录
     //
     // 这里用 weakly_canonical 把 "./"、"../" 这类相对片段化简掉：
-    //   不化简：/home/marisa/code1/AliceEdge/build_bench/../config/serch.conf
-    //   化简后：/home/marisa/code1/AliceEdge/config/serch.conf
+    //   不化简：<仓库根>/build/../config/serch.conf
+    //   化简后：<仓库根>/config/serch.conf
     // 化简之后，由配置推导出来的其他路径（log/model/db）也都是干净的绝对路径。
     fs::path configAbsPath = fs::weakly_canonical(fs::absolute(confPath));
     string projectRoot = configAbsPath.parent_path().parent_path().string();
@@ -527,12 +528,13 @@ int main(int argc, char* argv[])
     // 语义搜索的默认返回条数（可被 URL 参数 ?topk=N 覆盖）
     // ============================================================
     // 配置项 searchTopK：正整数 N 表示返回前 N 条，-1 表示返回全部候选。
-    // 值不合法（0、小于 -1、非数字）就回落到 20，并在控制台提示一句。
-    g_searchTopK = toIntOrDefault(cfg["searchTopK"], 20, "searchTopK");
+    // 默认 200 —— 检索场景下客户端通常还要做二次过滤/分页，给少了不够用。
+    // 值不合法（0、小于 -1、非数字）就回落到 200，并在控制台提示一句。
+    g_searchTopK = toIntOrDefault(cfg["searchTopK"], 200, "searchTopK");
     if (g_searchTopK == 0 || g_searchTopK < -1) {
         std::cerr << "[配置] searchTopK 的值 " << g_searchTopK
-                  << " 不合法（应为正整数或 -1），改用 20" << std::endl;
-        g_searchTopK = 20;
+                  << " 不合法（应为正整数或 -1），改用 200" << std::endl;
+        g_searchTopK = 200;
     }
     LOG_INFO("语义搜索默认返回条数 searchTopK=%d（客户端可用 ?topk=N 覆盖）", g_searchTopK);
 

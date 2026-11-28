@@ -30,7 +30,7 @@ private:
     condition_variable notFull;
     bool wakeUpFlag;
     mutex mx;
-    int captain;
+    int capacity;
     int size;
 };
 

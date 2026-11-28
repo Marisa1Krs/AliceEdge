@@ -23,9 +23,10 @@ void threadpool::start(){
 }
 //线程池的关
 void threadpool::stop(){
+    // 等任务队列清空：每秒轮询一次，避免 stop() 把还在排队的任务丢掉
     while(TaskQueue.isEmpty()){
         std::this_thread::sleep_for(std::chrono::seconds(1));
-    }//每一秒检测一次
+    }
     //主线程可能走的比其他线程快，如果主线程先一步走完，剩下任务队列里面的任务不会执行
     is_exit=1;
     TaskQueue.wakeUp();
