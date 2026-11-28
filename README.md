@@ -334,6 +334,9 @@ cd build
 
 ### 完整配置项
 
+> 与搜索返回条数相关的一项：`searchTopK`（默认 20）。正整数表示返回前 N 条，
+> `-1` 表示返回全部候选；客户端可用 URL 参数 `?topk=N` 覆盖单次请求。
+
 ```ini
 # ==================== 路径配置 ====================
 xmlPath:           # XML 语料库目录
@@ -378,6 +381,19 @@ logLevel:          # 日志级别：0=DEBUG 1=INFO 2=WARN 3=ERROR
 
 两个端点功能完全相同，均使用 BERT 语义搜索。
 
+**可选参数**:
+
+| 参数 | 说明 | 示例 |
+|------|------|------|
+| `q` / `query` / `keywords` | 查询关键词（三选一，需 URL 编码） | `q=%E7%99%8C%E7%97%87` |
+| `topk` / `limit` | 返回条数。正整数表示返回前 N 条；`-1` 表示返回全部候选 | `topk=50` |
+| （不传 `topk`） | 使用配置文件 `searchTopK` 的值，默认 20 | — |
+
+> 几个约定：
+> - `topk` 上限 10000，超出这个范围的值会被忽略、沿用配置默认值（防止一次请求把响应体撑爆）
+> - `topk=0`、负数、非数字同样会被忽略，回落到配置默认值
+> - 同一个 query 在不同 `topk` 下的结果会各自缓存（缓存 key 是 `query|topk`），互不污染
+
 **请求示例**:
 
 ```
@@ -420,7 +436,7 @@ Accept: application/json
 2. 调用 [`IVFIndex::searchCentroids()`](include/IVFIndex.h) 找到最近的 nprobe 个簇
 3. 仅从这些簇中 `SELECT ... WHERE cluster_id IN (...)` 读取文档
 4. 计算查询向量与各文档向量的点积（余弦相似度）
-5. 按相似度降序排列，默认返回 Top-10（`find()` 的 `topK` 参数默认 10；传 `-1` 返回全部候选）
+5. 按相似度降序排列，取前 `topk` 条返回（`topk` 来自 URL 参数或配置 `searchTopK`；`-1` 表示全部候选）
 
 ---
 
@@ -628,7 +644,7 @@ Accept: application/json
 
 | 指标 | 优化前 | 优化后 | 说明 |
 |------|--------|--------|------|
-| 单请求 p50 | 200 ms | **18 ms** | 加 `cluster_id` 索引 + `find()` 默认 `topK=10` |
+| 单请求 p50 | 200 ms | **18 ms** | 加 `cluster_id` 索引 + 返回条数可配（默认 20 条） |
 | QPS 峰值 | 5 | **93** | 2 线程到顶，之后只涨延迟不涨吞吐 |
 | 响应体 | 185~357 KB | **2.5~3.1 KB** | 一次返回 636~1200 条 → 10 条 |
 | BERT 单条编码 | 570 ms | **9.5 ms** | `seq_len` 按真实 token 数，不再跑满 512 |
@@ -639,7 +655,8 @@ Accept: application/json
 
 1. **BERT 按真实长度推理**（[`src/InferEngine.cpp`](src/InferEngine.cpp)）：输入 shape 从 `[1, 512]` 改为 `[1, realLen]`
 2. **`docs.cluster_id` 建索引**（[`sql/2026-11-28-add-cluster-index.sql`](sql/2026-11-28-add-cluster-index.sql)）：查询计划 `SCAN docs` → `SEARCH USING INDEX`
-3. **`find()` 默认 `topK=10`**（[`include/SemanticIndexer.h`](include/SemanticIndexer.h)）：一次只返回 10 条，不再把上千条正文读出来
+3. **返回条数可配**（`config/serch.conf` 的 `searchTopK` + URL 参数 `?topk=N`）：
+   默认返回 20 条，不再把上千条正文一次读出来；需要更多时用 `?topk=50`，需要全部时用 `?topk=-1`
 
 ### 已知瓶颈（下一步）
 

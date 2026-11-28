@@ -28,11 +28,14 @@ include_directories(
 
 # 显式列出所有需要编译的源文件
 # 【变更说明】已改为显式列表，替代原来的 aux_source_directory
-# 已排除以下文件（它们依赖 jieba，已被删除）：
-#   - DictProducer.cpp（词典构建，不再需要）
-#   - PageLibPreprocessor.cpp（倒排索引构建，已被向量检索替代）
-#   - SplitTool.cpp（jieba 分词包装器）
-#   - WebPage.cpp（包含 jieba 分词处理）
+# 以下文件属于旧版（TF-IDF + 倒排索引）实现，已从构建中移除：
+#   - PageLibPreprocessor.cpp（旧版 TF-IDF 倒排索引构建，已被 BGE 向量检索替代）
+#   - SplitTool.cpp（旧版分词包装器，现在分词走 WordPieceTokenizer）
+#   - WebPage.cpp（旧版网页结构体，依赖旧分词）
+#
+# 注意：jieba 并没有被移除。DictProducer.cpp 仍然在下面的 SRCS 里，
+#   /suggest 的「jieba 编辑距离」评分占 50% 权重，一直在用它。
+#   启动日志里能看到 "DictProducer 词典加载完成, 共 348818 个词条"。
 set(SRCS
     ${PROJECT_SOURCE_DIR}/src/Acceptor.cpp
     ${PROJECT_SOURCE_DIR}/src/Configer.cpp

@@ -517,11 +517,18 @@ json SemanticIndexer::find(const string& query, int topK) {
         return ans;
     }
 
-    // ---- 0. 查 LFU 缓存：如果之前搜过同样的词，直接返回 ----
+    // ---- 0. 查 LFU 缓存：如果之前搜过同样的词、且返回条数也相同，直接返回 ----
+    //
+    // 缓存 key 必须同时包含 query 和 topK：
+    //   同一个词在 topK=5 和 topK=50 下拿到的结果集是「同一批候选的不同前缀」，
+    //   但最终的 JSON 长度完全不同。如果只用 query 当 key，
+    //   ?topk=5 缓存的 5 条结果会污染后续 ?topk=50 的请求（实测确实会返回 5 条）。
+    std::string cacheKey = query + "|" + std::to_string(topK);
     {
-        auto cached = searchCache_.get(query);
+        auto cached = searchCache_.get(cacheKey);
         if (cached.has_value()) {
-            LOG_INFO("SemanticIndexer::find: LFU 缓存命中，直接返回 query='%s'", query.c_str());
+            LOG_INFO("SemanticIndexer::find: LFU 缓存命中，直接返回 query='%s' topK=%d",
+                     query.c_str(), topK);
             return cached.value();
         }
     }
@@ -659,7 +666,7 @@ json SemanticIndexer::find(const string& query, int topK) {
              nReturn > 0 ? scoredIds[0].first : 0.0);
 
     // ---- 6. 把结果写入 LFU 缓存，下次同样的查询直接秒回 ----
-    searchCache_.put(query, ans);
+    searchCache_.put(cacheKey, ans);
 
     return ans;
 }

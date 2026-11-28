@@ -1,5 +1,6 @@
 #include <iostream>
 #include <fstream>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <thread>
@@ -27,6 +28,12 @@ volatile bool g_serverReady = false;
 
 // 缓存的静态 HTML 页面内容（启动时从文件加载）
 string g_staticHtmlContent;
+
+// 语义搜索默认返回条数，启动时从 config/serch.conf 的 searchTopK 读取
+//   N > 0  : 返回前 N 条
+//   -1     : 返回全部候选（响应体会到 185~357 KB，慎用）
+// 客户端可以用 URL 参数 ?topk=N 覆盖单次请求
+int g_searchTopK = 20;
 
 namespace fs = std::filesystem;
 using std::cout;
@@ -92,7 +99,15 @@ string urlDecode(const string& input) {
 
 // 解析 HTTP GET 请求，提取路径和查询参数 q
 // 输入格式: "GET /search?q=keyword HTTP/1.1\r\n..."
-void parseHttpGet(const string& request, string& path, string& query) {
+/**
+ * @brief 解析 HTTP GET 请求行，取出路径、关键词、返回条数
+ *
+ * @param request  原始 HTTP 请求文本
+ * @param path      [输出] 请求路径，如 /search
+ * @param query     [输出] 关键词（q / query / keywords 三种写法都认）
+ * @param topK      [输入输出] 进来时是配置里的默认值；如果 URL 带了 topk / limit 就覆盖它
+ */
+void parseHttpGet(const string& request, string& path, string& query, int& topK) {
     size_t lineEnd = request.find("\r\n");
     if (lineEnd == string::npos) {
         path = "/"; query = "";
@@ -119,9 +134,19 @@ void parseHttpGet(const string& request, string& path, string& query) {
             if (eq != string::npos) {
                 string key = pair.substr(0, eq);
                 string val = pair.substr(eq + 1);
-                if (key == "q" || key == "query" || key == "keywords") {
+                // 关键词：支持 q / query / keywords 三种写法，只取第一次出现的
+                if ((key == "q" || key == "query" || key == "keywords") && query.empty()) {
                     query = urlDecode(val);
-                    break;
+                } else if (key == "topk" || key == "topK" || key == "limit") {
+                    // 返回条数：只接受「正整数 N」或「-1 表示全部」
+                    //   0、小于 -1 的值、非数字都忽略（沿用配置里的默认值）
+                    //   上限 10000，避免 ?topk=99999999 把响应体和服务一起撑爆
+                    char* endPtr = NULL;
+                    long parsed = std::strtol(val.c_str(), &endPtr, 10);
+                    if (endPtr != NULL && *endPtr == '\0' &&
+                        (parsed > 0 || parsed == -1) && parsed <= 10000) {
+                        topK = static_cast<int>(parsed);
+                    }
                 }
             }
             if (amp == string::npos) break;
@@ -160,19 +185,22 @@ string buildHttpResponse(const string& body, const string& contentType, int stat
 // ============================================================
 // HTTP 请求处理函数：使用语义搜索替代倒排索引
 // ============================================================
-void handleHttpRequest(const string& path, const string& query, shared_ptr<TcpConnetion> con)
+void handleHttpRequest(const string& path, const string& query, int topK,
+                       shared_ptr<TcpConnetion> con)
 {
-    LOG_INFO("HTTP path=%s, query=%s", path.c_str(), query.c_str());
+    LOG_INFO("HTTP path=%s, query=%s, topk=%d", path.c_str(), query.c_str(), topK);
     json msgJson;
 
     if (path == "/search" || path == "/semantic") {
         // 语义搜索（BERT 向量检索）
         if (!query.empty()) {
-            // 只取前 10 条。
-            // 原先这里不传 topK，等于 -1（返回全部候选）：实测一次返回 600~1200 条、
-            // 响应体 185~357 KB，而 phase2 取这些正文要花约 14 ms。
-            // 改成 10 之后响应体降到几 KB，phase2 降到 0.08 ms。
-            msgJson = SemanticIndexer::getPtr()->find(query, 10);
+            // 返回条数由 topK 决定，来源有两个（后者优先）：
+            //   1) 配置文件 searchTopK（默认 20）
+            //   2) URL 参数 ?topk=N（N 为正数，或 -1 表示返回全部候选）
+            //
+            // 为什么不写死数字：写死 10 会让调用方拿不到更多结果；
+            // 写死 -1 又会一次搬 600~1200 条正文（响应体 185~357 KB，phase2 多花 14 ms）。
+            msgJson = SemanticIndexer::getPtr()->find(query, topK);
         } else {
             msgJson["error"] = "请提供搜索关键词，例如 GET /search?q=关键词";
         }
@@ -215,7 +243,9 @@ void onMessage(const shared_ptr<TcpConnetion> &con)
     string httpReq = con->recvHttp();
 
     string path, query;
-    parseHttpGet(httpReq, path, query);
+    // 先放配置里的默认条数，parseHttpGet 若在 URL 里看到 ?topk= 会覆盖它
+    int topK = g_searchTopK;
+    parseHttpGet(httpReq, path, query, topK);
 
     // 根路径 → 返回静态 HTML 页面（即使索引未就绪也可访问前端界面）
     if (path == "/" || path.empty()) {
@@ -260,7 +290,7 @@ void onMessage(const shared_ptr<TcpConnetion> &con)
 
     // 提交任务到线程池处理
     Task *t = new Task();
-    t->setTask(std::bind(&handleHttpRequest, path, query, con));
+    t->setTask(std::bind(&handleHttpRequest, path, query, topK, con));
     tpool->addTask(t);
 }
 
@@ -492,6 +522,19 @@ int main(int argc, char* argv[])
     } else {
         LOG_WARN("静态页面文件不存在: %s，根路径将返回 500 错误", htmlPath.c_str());
     }
+
+    // ============================================================
+    // 语义搜索的默认返回条数（可被 URL 参数 ?topk=N 覆盖）
+    // ============================================================
+    // 配置项 searchTopK：正整数 N 表示返回前 N 条，-1 表示返回全部候选。
+    // 值不合法（0、小于 -1、非数字）就回落到 20，并在控制台提示一句。
+    g_searchTopK = toIntOrDefault(cfg["searchTopK"], 20, "searchTopK");
+    if (g_searchTopK == 0 || g_searchTopK < -1) {
+        std::cerr << "[配置] searchTopK 的值 " << g_searchTopK
+                  << " 不合法（应为正整数或 -1），改用 20" << std::endl;
+        g_searchTopK = 20;
+    }
+    LOG_INFO("语义搜索默认返回条数 searchTopK=%d（客户端可用 ?topk=N 覆盖）", g_searchTopK);
 
     // ============================================================
     // 第一阶段：启动 TCP 服务器和线程池
