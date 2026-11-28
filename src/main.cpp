@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <thread>
+#include <filesystem>
 #include "json.hpp"
 #include "mylog.h"
 #include "Configer.h"
@@ -27,6 +28,7 @@ volatile bool g_serverReady = false;
 // 缓存的静态 HTML 页面内容（启动时从文件加载）
 string g_staticHtmlContent;
 
+namespace fs = std::filesystem;
 using std::cout;
 using std::endl;
 using std::string;
@@ -263,26 +265,218 @@ void onClose(const shared_ptr<TcpConnetion> &con)
     cout << "链接已经关闭" << endl;
 }
 
+// ============================================================
+// 启动参数处理的小工具
+// ============================================================
+
+/**
+ * @brief 判断一个文件是否能打开（用来探测"配置文件是否存在"）
+ *
+ * 为什么不用 std::filesystem：这个判断只需要"能不能打开"，
+ * 用 ifstream 一行就够，不引入额外依赖，也不会因为权限问题误判。
+ */
+static bool file_can_open(const string& path)
+{
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream probe(path.c_str());
+    return probe.is_open();
+}
+
+/**
+ * @brief 取出一个路径里"目录"的部分
+ *
+ * 例如 "./build/server"                        → "./build"
+ *      "/home/marisa/code1/AliceEdge/build/server" → "/home/marisa/code1/AliceEdge/build"
+ *      "server"（没有斜杠）                      → "."
+ */
+static string dirname_of(const string& path)
+{
+    size_t pos = path.find_last_of('/');
+    if (pos == string::npos) {
+        return ".";
+    }
+    if (pos == 0) {
+        return "/";
+    }
+    return path.substr(0, pos);
+}
+
+/**
+ * @brief 依次尝试若干候选路径，返回第一个能打开的配置文件路径
+ *
+ * 为什么需要它：
+ *   旧代码把配置路径写死成 "config/serch.conf"，这是一个"相对当前工作目录"的路径。
+ *   于是出现很别扭的现象：
+ *     - 在仓库根目录运行 ./build/server            → 正常
+ *     - 进入 build/ 目录运行 ./server              → 报"无法打开配置文件"，然后崩溃
+ *   这不是使用者的错，是程序对"工作目录"太敏感。这里改成按顺序找，任何一种常见启动方式都能跑。
+ *
+ * 查找顺序（越靠前优先级越高）：
+ *   1. 命令行显式指定的路径（argc >= 2 时的 argv[1]）
+ *   2. 当前目录下的 config/serch.conf              ← 在仓库根目录运行
+ *   3. 当前目录上一级的 config/serch.conf           ← 在 build/ 或 build_bench/ 目录运行
+ *   4. 可执行文件所在目录的上一级 config/serch.conf  ← 在任何目录用绝对路径启动
+ *
+ * @return 可用的配置路径；都找不到时返回空字符串
+ */
+static string find_config_file(int argc, char* argv[])
+{
+    // 第 1 优先：命令行指定的路径，使用者说了算
+    if (argc >= 2) {
+        return argv[1];
+    }
+
+    // 第 2、3 优先：相对当前工作目录的常见位置
+    vector<string> candidates;
+    candidates.push_back("config/serch.conf");
+    candidates.push_back("../config/serch.conf");
+
+    // 第 4 优先：从可执行文件的位置往上找（用 ./build/server 启动时命中）
+    if (argc >= 1 && argv[0] != NULL) {
+        string exe_dir = dirname_of(argv[0]);
+        candidates.push_back(exe_dir + "/../config/serch.conf");
+    }
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (file_can_open(candidates[i])) {
+            return candidates[i];
+        }
+    }
+
+    return "";
+}
+
+/**
+ * @brief 把字符串转成整数；失败时返回默认值，绝不抛异常
+ *
+ * 旧代码直接写 std::stoi(cfg["logBufferSize"])。一旦配置里少了这个键，
+ * cfg["..."] 返回空字符串，stoi("") 会抛 std::invalid_argument，
+ * 进程当场被打死，屏幕上只有一句：
+ *     terminate called after throwing an instance of 'std::invalid_argument'
+ *     what():  stoi
+ * 完全看不出是哪个配置项、什么问题。这里换成"打印清楚 + 用默认值继续"。
+ *
+ * @param text     配置里读到的字符串
+ * @param fallback 解析失败时使用的默认值
+ * @param key_name 配置项名字（只用于打印报错）
+ */
+static int to_int_or_default(const string& text, int fallback, const char* key_name)
+{
+    if (text.empty()) {
+        std::cerr << "[配置] 缺少配置项 " << key_name
+                  << "，先使用默认值 " << fallback << std::endl;
+        return fallback;
+    }
+
+    try {
+        return std::stoi(text);
+    } catch (const std::exception& e) {
+        std::cerr << "[配置] 配置项 " << key_name << " 的值 \"" << text
+                  << "\" 不是合法整数，先使用默认值 " << fallback << std::endl;
+        return fallback;
+    }
+}
+
 int main(int argc, char* argv[])
 {
-    // 配置文件路径：支持命令行参数指定，默认相对当前工作目录
-    string confPath = "config/serch.conf";
-    if (argc >= 2) {
-        confPath = argv[1];
+    // ============================================================
+    // 第 1 步：定位配置文件
+    // ============================================================
+    string confPath = find_config_file(argc, argv);
+    if (confPath.empty()) {
+        std::cerr << "[启动失败] 找不到配置文件 config/serch.conf" << std::endl;
+        std::cerr << "  已尝试以下位置：" << std::endl;
+        std::cerr << "    1. 命令行参数（本次没有提供）" << std::endl;
+        std::cerr << "    2. ./config/serch.conf" << std::endl;
+        std::cerr << "    3. ../config/serch.conf" << std::endl;
+        std::cerr << "    4. <可执行文件所在目录>/../config/serch.conf" << std::endl;
+        std::cerr << "  解决办法（任选一个）：" << std::endl;
+        std::cerr << "    a) 回到仓库根目录再启动："
+                  << "cd /home/marisa/code1/AliceEdge && ./build/server" << std::endl;
+        std::cerr << "    b) 直接给出配置文件的绝对路径："
+                  << "./server /home/marisa/code1/AliceEdge/config/serch.conf" << std::endl;
+        return 1;
     }
+
+    // 解析项目根目录：从配置文件路径反推
+    // 约定：配置文件位于 {projectRoot}/config/serch.conf
+    // 所以 projectRoot = 配置文件的绝对路径 的父目录 的父目录
+    //
+    // 这里用 weakly_canonical 把 "./"、"../" 这类相对片段化简掉：
+    //   不化简：/home/marisa/code1/AliceEdge/build_bench/../config/serch.conf
+    //   化简后：/home/marisa/code1/AliceEdge/config/serch.conf
+    // 化简之后，由配置推导出来的其他路径（log/model/db）也都是干净的绝对路径。
+    fs::path configAbsPath = fs::weakly_canonical(fs::absolute(confPath));
+    string projectRoot = configAbsPath.parent_path().parent_path().string();
+
     Configer con(confPath);
     auto& cfg = con.getConfigMap();
 
-    // 初始化日志：路径、缓冲区大小、日志级别
-    string logPath = cfg["logPath"];
-    int logBufSize = std::stoi(cfg["logBufferSize"]);
-    int logLevel = std::stoi(cfg["logLevel"]);
-    mylog::init(logPath, logBufSize, static_cast<LogLevel>(logLevel));
+    // ============================================================
+    // 第 2 步：初始化日志（必须早于任何 LOG_*）
+    // ============================================================
+    // 注意：mylog::getPtr() 在未初始化时会直接 abort()，
+    // 所以 mylog::init() 一定要放在第一条 LOG_INFO 之前。
+    {
+        string logPathAbs = cfg["logPath"];
+        if (!logPathAbs.empty() && logPathAbs[0] != '/') {
+            logPathAbs = projectRoot + "/" + logPathAbs;
+        }
+        int logBufSize = to_int_or_default(cfg["logBufferSize"], 4096, "logBufferSize");
+        int logLevel   = to_int_or_default(cfg["logLevel"], 1, "logLevel");
+        mylog::init(logPathAbs, logBufSize, static_cast<LogLevel>(logLevel));
+    }
+    LOG_INFO("配置文件: %s", configAbsPath.c_str());
+    LOG_INFO("项目根目录: %s", projectRoot.c_str());
+
+    // 将所有已知路径配置项从相对路径转为基于项目根目录的绝对路径
+    // 这样后续所有模块（如 SemanticIndexer）从 config map 读取时自动得到绝对路径
+    vector<string> pathKeys = {
+        "xmlPath", "modelPath", "vocabPath", "sqliteDbPath",
+        "ivfIndexPath", "jiebaDictPath", "logPath", "htmlPagePath"
+    };
+    for (const auto& key : pathKeys) {
+        auto it = cfg.find(key);
+        if (it != cfg.end() && !it->second.empty() && it->second[0] != '/') {
+            it->second = projectRoot + "/" + it->second;
+            LOG_INFO("配置路径 [%s] → %s", key.c_str(), it->second.c_str());
+        }
+    }
+
+    // ============================================================
+    // 第 3 步：检查必需配置项，缺了就明确报错退出
+    // ============================================================
+    // 为什么要有这一步：
+    //   配置文件写错（少一行、拼错键名、整个文件找不到）时，旧代码的表现是
+    //   继续往下跑，然后在某个 std::stoi("") 或空路径上崩掉，
+    //   报错信息与真正的原因毫无关系，非常难查。
+    //   这里提前把"必需项"逐个核对一遍，缺哪个就说哪个。
+    {
+        vector<string> requiredKeys = { "modelPath", "vocabPath", "sqliteDbPath" };
+        bool config_ok = true;
+
+        for (size_t i = 0; i < requiredKeys.size(); ++i) {
+            string key = requiredKeys[i];
+            if (cfg[key].empty()) {
+                std::cerr << "[配置] 缺少必需配置项: " << key << std::endl;
+                config_ok = false;
+            }
+        }
+
+        if (!config_ok) {
+            std::cerr << "[启动失败] 配置文件不完整：" << configAbsPath.string() << std::endl;
+            std::cerr << "  请对照 config/serch.conf 补齐上面列出的配置项后重试。" << std::endl;
+            return 1;
+        }
+    }
+
 
     // 加载静态 HTML 页面到内存缓存
     string htmlPath = cfg["htmlPagePath"];
     if (htmlPath.empty()) {
-        htmlPath = "cli/html/cli.html";  // 默认相对当前工作目录
+        htmlPath = projectRoot + "/cli/html/cli.html";
     }
     std::ifstream ifs(htmlPath);
     if (ifs) {
@@ -300,12 +494,12 @@ int main(int argc, char* argv[])
     // ============================================================
     string serverIp = cfg["serverIp"];
     string serverPort = cfg["serverPort"];
-    int subLoopCount = std::stoi(cfg["subEventLoopCount"]);
+    int subLoopCount = to_int_or_default(cfg["subEventLoopCount"], 4, "subEventLoopCount");
 
     server = new TcpServer(serverIp, serverPort, subLoopCount);
 
-    int threadCount = std::stoi(cfg["threadPoolThreadCount"]);
-    int queueSize = std::stoi(cfg["threadPoolQueueSize"]);
+    int threadCount = to_int_or_default(cfg["threadPoolThreadCount"], 4, "threadPoolThreadCount");
+    int queueSize = to_int_or_default(cfg["threadPoolQueueSize"], 64, "threadPoolQueueSize");
     tpool = new threadpool(threadCount, queueSize);
 
     server->setCallBack(onNewConnet, onMessage, onClose);
