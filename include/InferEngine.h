@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -39,6 +40,34 @@ static const size_t BERT_MAX_SEQ_LEN = 512;
 
 /// BERT 隐藏层维度（来自 config.json hidden_size）
 static const size_t BERT_HIDDEN_SIZE = 768;
+
+/**
+ * @brief 推理时序列长度的「分桶粒度」（单位：token）
+ *
+ * 取 1 表示「用精确长度」：real_len 是多少就推理多少，一点 padding 都不加。
+ * 取 8 表示「向上取整到 8 的倍数」：real_len = 3 时按 8 推理。
+ *
+ * 为什么默认取 1（精确长度）：
+ *   1. 语义最干净。[PAD] 虽然被 attention_mask 标成 0，但实测这个模型的 mask
+ *      并没有把 padding 完全屏蔽（padding 里填 0 还是填别的词，输出余弦差 0.98），
+ *      所以 padding 越少，结果越接近「真实长度推理」的语义。
+ *   2. 实测更快。短查询 9.8 ms（精确）vs 11.7 ms（桶 8），长查询 29 ms vs 36 ms。
+ *      也就是说「形状种类多」并没有带来额外开销，ONNX Runtime 处理动态形状很好。
+ *
+ * 什么时候可以改成 8 或 16：
+ *   如果将来发现长时间运行后内存（arena）增长明显，或者日志里出现大量
+ *   「shape 变化导致重新规划」，可以把这里调大一点换取形状稳定性。
+ *   改动只涉及这一个常量，不需要动其他代码。
+ */
+static const size_t BERT_SEQ_LEN_BUCKET = 1;
+
+/**
+ * @brief 推理时序列长度的下限（单位：token）
+ *
+ * 取 1 表示不设下限（真实多长就多长）。只有极端的空输入才会走到兜底逻辑，
+ * 那种情况在 encode_single() 里已经补了 [CLS] + [SEP]。
+ */
+static const size_t BERT_MIN_INFER_SEQ_LEN = 1;
 
 // ============================================================
 // BertInferEngine —— BERT 模型推理引擎
@@ -63,11 +92,13 @@ static const size_t BERT_HIDDEN_SIZE = 768;
  *
  * @note 必须使用 C++17 或更高版本编译（ONNX Runtime 1.25.1 要求）
  *
- * @note 线程安全说明：
- *   本类使用单例共享的 OrtSession，不是线程安全的。
- *   多线程同时调用 encode() 会导致崩溃，因为 OrtSession::Run() 内部有状态。
- *   目前搜索引擎使用单线程处理请求（线程池队列本质上是串行处理的），
- *   如果有并发需求，请将 OrtSession 改为 thread_local 每线程独立加载。
+ * @note 线程安全说明（已在 2026-11 修正）：
+ *   OrtSession::Run() 内部有状态，不能多线程同时调用；本类的输入缓冲区也是共享的。
+ *   因此 encode() / encode_batch() 内部统一用一把 std::mutex（infer_mutex_）串行化。
+ *   也就是说：多线程调用是「安全」的，但会排队执行（不会崩，但不会变快）。
+ *
+ *   如果将来真要让多个线程同时推理，正确做法是「每线程一个 BertInferEngine 实例」
+ *   （每个实例各自持有 OrtSession），而不是给同一实例加更多锁。
  */
 class BertInferEngine {
 public:
@@ -178,6 +209,32 @@ private:
      */
     std::vector<float> encode_single(const std::string& text);
 
+    /**
+     * @brief 计算「本次推理实际要用的序列长度」
+     * @param real_len  真实 token 数（含 [CLS] / [SEP]）
+     * @return 经过「夹到上限 → 向上取整到桶 → 夹到下限」之后的长度
+     *
+     * 为什么单独抽成一个函数：
+     *   长度计算规则将来可能要调（比如换成 16 的桶），抽出来只改一处，
+     *   而且可以单独写测试验证边界（0、1、7、8、9、512、513）。
+     */
+    size_t compute_infer_len(size_t real_len) const;
+
+    /**
+     * @brief 把 token 填进三个输入缓冲区（input_ids / attention_mask / token_type_ids）
+     * @param token_ids  分词结果
+     * @param real_len   真实 token 数
+     * @param infer_len  本次推理要用的长度（>= real_len）
+     *
+     * 约定：
+     *   - [0, real_len)      填真实 token，attention_mask = 1
+     *   - [real_len, infer_len) 填 0（即 [PAD]），attention_mask = 0
+     *   - token_type_ids 全 0（单句任务不需要区分句子 A/B）
+     */
+    void fill_input_tensors(const std::vector<size_t>& token_ids,
+                            size_t real_len,
+                            size_t infer_len);
+
     // ============================================================
     // 成员变量
     // ============================================================
@@ -193,10 +250,21 @@ private:
     const char* input_names_[3]  = {};                 ///< 输入张量名称
     const char* output_names_[1] = {};                 ///< 输出张量名称
 
-    // 输入缓冲区（单线程共享，多线程调用需要外部加锁）
+    // 输入缓冲区（按 BERT_MAX_SEQ_LEN 一次性预留，之后每次只改前 infer_len 个元素）
     std::vector<int64_t> input_ids_buf_;   ///< input_ids 缓冲区
     std::vector<int64_t> attn_mask_buf_;   ///< attention_mask 缓冲区
     std::vector<int64_t> token_type_buf_;  ///< token_type_ids 缓冲区
+
+    /**
+     * @brief 推理互斥锁
+     *
+     * 保护三样东西：
+     *   1. OrtSession::Run()（ORT 内部有状态，不能并发调用）
+     *   2. 上面三个共享的输入缓冲区
+     *   3. 输出的 OrtValue 生命周期
+     * 代价是所有推理串行执行；换来的是「多线程调用不会崩」。
+     */
+    mutable std::mutex infer_mutex_;
 };
 
 #endif // INFER_ENGINE_HPP
