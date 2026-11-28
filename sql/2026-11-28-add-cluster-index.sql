@@ -1,0 +1,22 @@
+-- ============================================================
+-- 给 docs.cluster_id 建索引
+-- ============================================================
+-- 背景
+--   find() 的第一阶段是：
+--       SELECT id, embedding FROM docs WHERE cluster_id IN (5 个簇)
+--   但 docs 表只有 PRIMARY KEY(id)，cluster_id 上没有索引，
+--   于是 SQLite 只能 SCAN docs（全表扫描 345 MB），实测 226 ms。
+--
+-- 效果（同一台机器、同一份数据）
+--   查询计划：SCAN docs  →  SEARCH docs USING INDEX idx_docs_cluster (cluster_id=?)
+--   phase1 耗时：226 ms  →  56 ms
+--   单请求 p50：200 ms   →  34 ms
+--   并发 QPS 上限：5      →  45
+--
+-- 注意
+--   这条索引属于「部署动作」，不在代码提交里自动生效。
+--   换新环境（或重建过 semantic_index.db）后需要重新执行一次。
+--   建索引本身只要 0.2 s（39,014 行）。
+-- ============================================================
+
+CREATE INDEX IF NOT EXISTS idx_docs_cluster ON docs(cluster_id);

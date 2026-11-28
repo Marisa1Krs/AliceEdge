@@ -82,3 +82,9 @@ log/
 # Build index package (WSL2 CUDA index builder)
 build_index_pkg/
 m3e-base-onnx/
+
+# 本地改动前的备份文件（形如 src/main.cpp.bak_topk）
+*.bak_*
+
+# 压测用的备用构建目录（与 build/ 分开，避免污染）
+build_bench/
