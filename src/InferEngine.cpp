@@ -21,11 +21,11 @@
  *   都花在计算「一堆 [PAD]」上。
  *
  * 【改之后的做法】
- *   1. 分词得到真实 token 数 real_len；
- *   2. 由 compute_infer_len() 把 real_len 向上取整到 8 的倍数，得到 infer_len
+ *   1. 分词得到真实 token 数 realLen；
+ *   2. 由 computeInferLen() 把 realLen 向上取整到 8 的倍数，得到 inferLen
  *      （分桶的理由写在 InferEngine.h 的 BERT_SEQ_LEN_BUCKET 注释里）；
- *   3. 输入张量形状用 {1, infer_len}，不再是 {1, 512}；
- *   4. Mean Pooling 仍然只统计前 real_len 个 token（不能把 [PAD] 的向量平均进去）。
+ *   3. 输入张量形状用 {1, inferLen}，不再是 {1, 512}；
+ *   4. Mean Pooling 仍然只统计前 realLen 个 token（不能把 [PAD] 的向量平均进去）。
  *
  * 【为什么以前能写得出来、而且不算"随便写"】
  *   见本文件末尾的「为什么当初会写成 512」一节，那里记录了三个具体原因。
@@ -56,7 +56,7 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
 
     // ---- 2. 创建 OrtEnv ----
     OrtEnv* env_raw = nullptr;
-    check_status(
+    checkStatus(
         api_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "bert_infer", &env_raw),
         "创建 OrtEnv 失败");
     env_.reset(env_raw);
@@ -64,14 +64,14 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
 
     // ---- 3. 创建 SessionOptions ----
     OrtSessionOptions* sess_opts_raw = nullptr;
-    check_status(
+    checkStatus(
         api_->CreateSessionOptions(&sess_opts_raw),
         "创建 SessionOptions 失败");
     sess_opts_.reset(sess_opts_raw);
     sess_opts_.get_deleter().api = api_;
 
     // 设置图优化级别为全部优化
-    check_status(
+    checkStatus(
         api_->SetSessionGraphOptimizationLevel(sess_opts_raw, ORT_ENABLE_ALL),
         "设置图优化级别失败");
 
@@ -80,16 +80,16 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
     //   inter_op 控制「不同算子之间」的并行度（有数据依赖的算子无法并行）。
     // 这里写 2 是历史遗留值（当年的开发机是 2 核）。换到 8 核机器后可以调大，
     // 但要注意：调大只在「单次推理」上有效，和序列长度优化是两件独立的事。
-    check_status(
+    checkStatus(
         api_->SetIntraOpNumThreads(sess_opts_raw, 2),
         "设置 intra_op_num_threads 失败");
-    check_status(
+    checkStatus(
         api_->SetInterOpNumThreads(sess_opts_raw, 1),
         "设置 inter_op_num_threads 失败");
 
     // ---- 4. 创建 CPU MemoryInfo（用于创建输入张量） ----
     OrtMemoryInfo* mem_info_raw = nullptr;
-    check_status(
+    checkStatus(
         api_->CreateMemoryInfo("Cpu", OrtArenaAllocator, 0, OrtMemTypeDefault, &mem_info_raw),
         "创建 MemoryInfo 失败");
     mem_info_.reset(mem_info_raw);
@@ -97,7 +97,7 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
 
     // ---- 5. 加载 ONNX 模型，创建主 Session ----
     OrtSession* session_raw = nullptr;
-    check_status(
+    checkStatus(
         api_->CreateSession(env_.get(), model_path.c_str(), sess_opts_.get(), &session_raw),
         "加载模型失败: " + model_path);
     session_.reset(session_raw);
@@ -105,7 +105,7 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
 
     // ---- 6. 获取输入输出张量名称 ----
     OrtAllocator* allocator = nullptr;
-    check_status(
+    checkStatus(
         api_->GetAllocatorWithDefaultOptions(&allocator),
         "获取默认分配器失败");
 
@@ -113,21 +113,21 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
     char* in1 = nullptr;
     char* in2 = nullptr;
     char* out0 = nullptr;
-    check_status(api_->SessionGetInputName(session_.get(), 0, allocator, &in0), "获取输入名称[0]失败");
-    check_status(api_->SessionGetInputName(session_.get(), 1, allocator, &in1), "获取输入名称[1]失败");
-    check_status(api_->SessionGetInputName(session_.get(), 2, allocator, &in2), "获取输入名称[2]失败");
-    check_status(api_->SessionGetOutputName(session_.get(), 0, allocator, &out0), "获取输出名称失败");
+    checkStatus(api_->SessionGetInputName(session_.get(), 0, allocator, &in0), "获取输入名称[0]失败");
+    checkStatus(api_->SessionGetInputName(session_.get(), 1, allocator, &in1), "获取输入名称[1]失败");
+    checkStatus(api_->SessionGetInputName(session_.get(), 2, allocator, &in2), "获取输入名称[2]失败");
+    checkStatus(api_->SessionGetOutputName(session_.get(), 0, allocator, &out0), "获取输出名称失败");
     input_names_[0] = in0;
     input_names_[1] = in1;
     input_names_[2] = in2;
     output_names_[0] = out0;
 
     // ---- 7. 预分配输入缓冲区 ----
-    // 这里一次性按「最大长度」预留，之后每次推理只改写前 infer_len 个元素。
+    // 这里一次性按「最大长度」预留，之后每次推理只改写前 inferLen 个元素。
     // 好处：每个请求都不再 new/delete，避免内存分配抖动。
-    input_ids_buf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
-    attn_mask_buf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
-    token_type_buf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
+    inputIdsBuf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
+    attnMaskBuf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
+    tokenTypeBuf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
 }
 
 // ============================================================
@@ -137,11 +137,11 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
 /**
  * @brief 将文本编码为 768 维句向量
  *
- * 这一层只做转发，真正的逻辑在 encode_single() 里（方便单独加锁/加测试）。
+ * 这一层只做转发，真正的逻辑在 encodeSingle() 里（方便单独加锁/加测试）。
  */
 std::vector<float> BertInferEngine::encode(const std::string& text)
 {
-    return encode_single(text);
+    return encodeSingle(text);
 }
 
 /**
@@ -152,14 +152,14 @@ std::vector<float> BertInferEngine::encode(const std::string& text)
  * 分桶推理，循环反而更简单、也不会因为一两句长文本把整个 batch 拖慢。
  * 如果将来要在建库阶段提速，可以另写一个「按长度排序后分桶组 batch」的版本。
  */
-std::vector<std::vector<float> > BertInferEngine::encode_batch(
+std::vector<std::vector<float> > BertInferEngine::encodeBatch(
     const std::vector<std::string>& texts)
 {
     std::vector<std::vector<float> > results;
     results.reserve(texts.size());
 
     for (size_t i = 0; i < texts.size(); ++i) {
-        results.push_back(encode_single(texts[i]));
+        results.push_back(encodeSingle(texts[i]));
     }
     return results;
 }
@@ -171,7 +171,7 @@ std::vector<std::vector<float> > BertInferEngine::encode_batch(
 /**
  * @brief 检查 OrtStatus，失败时抛出异常（带上下文信息，便于定位是哪一步失败）
  */
-void BertInferEngine::check_status(OrtStatus* status, const std::string& msg)
+void BertInferEngine::checkStatus(OrtStatus* status, const std::string& msg)
 {
     if (status != nullptr) {
         const OrtApi* api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
@@ -193,96 +193,96 @@ void BertInferEngine::check_status(OrtStatus* status, const std::string& msg)
  *   5. 取整之后可能又超过上限，所以再夹一次。
  *
  * 举例（桶 = 8、下限 = 8）：
- *   real_len =  3 → 8
- *   real_len =  8 → 8
- *   real_len =  9 → 16
- *   real_len = 17 → 24
- *   real_len = 512 → 512
- *   real_len = 900 → 512（被上限截断）
+ *   realLen =  3 → 8
+ *   realLen =  8 → 8
+ *   realLen =  9 → 16
+ *   realLen = 17 → 24
+ *   realLen = 512 → 512
+ *   realLen = 900 → 512（被上限截断）
  */
-size_t BertInferEngine::compute_infer_len(size_t real_len) const
+size_t BertInferEngine::computeInferLen(size_t realLen) const
 {
     // 第 1 步：防御空输入
-    size_t infer_len = real_len;
-    if (infer_len == 0) {
-        infer_len = 1;
+    size_t inferLen = realLen;
+    if (inferLen == 0) {
+        inferLen = 1;
     }
 
     // 第 2 步：先夹上限（后面取整可能再加一点，所以最后还要再夹一次）
-    if (infer_len > BERT_MAX_SEQ_LEN) {
-        infer_len = BERT_MAX_SEQ_LEN;
+    if (inferLen > BERT_MAX_SEQ_LEN) {
+        inferLen = BERT_MAX_SEQ_LEN;
     }
 
     // 第 3 步：向上取整到桶大小
     // 用「余数」来判断，比 ceil 更直观，也不依赖浮点
     if (BERT_SEQ_LEN_BUCKET > 1) {
-        size_t remainder = infer_len % BERT_SEQ_LEN_BUCKET;
+        size_t remainder = inferLen % BERT_SEQ_LEN_BUCKET;
         if (remainder != 0) {
-            infer_len = infer_len + (BERT_SEQ_LEN_BUCKET - remainder);
+            inferLen = inferLen + (BERT_SEQ_LEN_BUCKET - remainder);
         }
     }
 
     // 第 4 步：夹下限
-    if (infer_len < BERT_MIN_INFER_SEQ_LEN) {
-        infer_len = BERT_MIN_INFER_SEQ_LEN;
+    if (inferLen < BERT_MIN_INFER_SEQ_LEN) {
+        inferLen = BERT_MIN_INFER_SEQ_LEN;
     }
 
     // 第 5 步：取整/夹下限之后可能又超上限，再夹一次
-    if (infer_len > BERT_MAX_SEQ_LEN) {
-        infer_len = BERT_MAX_SEQ_LEN;
+    if (inferLen > BERT_MAX_SEQ_LEN) {
+        inferLen = BERT_MAX_SEQ_LEN;
     }
 
-    return infer_len;
+    return inferLen;
 }
 
 /**
  * @brief 把 token 填进三个输入缓冲区
  *
  * 具体填法：
- *   - input_ids[i]        : i < real_len 时填 token id，否则填 0（0 就是 [PAD]）
- *   - attention_mask[i]   : i < real_len 时为 1，否则为 0（告诉模型哪些是真词）
+ *   - input_ids[i]        : i < realLen 时填 token id，否则填 0（0 就是 [PAD]）
+ *   - attention_mask[i]   : i < realLen 时为 1，否则为 0（告诉模型哪些是真词）
  *   - token_type_ids[i]   : 全部填 0（单句任务不需要区分句子 A / 句子 B）
  *
- * 只清 [0, infer_len) 这一段而不是整个 512：
- *   因为张量形状只有 infer_len 那么长，后面的旧值根本不会被模型读到，
+ * 只清 [0, inferLen) 这一段而不是整个 512：
+ *   因为张量形状只有 inferLen 那么长，后面的旧值根本不会被模型读到，
  *   少写几百个 int64_t，省一点内存带宽，也让代码意图更清楚。
  */
-void BertInferEngine::fill_input_tensors(const std::vector<size_t>& token_ids,
-                                        size_t real_len,
-                                        size_t infer_len)
+void BertInferEngine::fillInputTensors(const std::vector<size_t>& tokenIds,
+                                        size_t realLen,
+                                        size_t inferLen)
 {
-    // 逐位填充：前 real_len 个位置放真词，后面 infer_len - real_len 个位置放 [PAD]
-    for (size_t i = 0; i < infer_len; ++i) {
-        if (i < real_len) {
-            input_ids_buf_[i] = static_cast<int64_t>(token_ids[i]);
-            attn_mask_buf_[i] = 1;
+    // 逐位填充：前 realLen 个位置放真词，后面 inferLen - realLen 个位置放 [PAD]
+    for (size_t i = 0; i < inferLen; ++i) {
+        if (i < realLen) {
+            inputIdsBuf_[i] = static_cast<int64_t>(tokenIds[i]);
+            attnMaskBuf_[i] = 1;
         } else {
-            input_ids_buf_[i] = 0;   // 0 = [PAD]
-            attn_mask_buf_[i] = 0;   // 0 = 不参与注意力
+            inputIdsBuf_[i] = 0;   // 0 = [PAD]
+            attnMaskBuf_[i] = 0;   // 0 = 不参与注意力
         }
-        token_type_buf_[i] = 0;      // 单句任务恒为 0
+        tokenTypeBuf_[i] = 0;      // 单句任务恒为 0
     }
 }
 
 /**
  * @brief 单条文本的完整推理：分词 → 定长度 → 填张量 → 跑模型 → 池化 → 归一化
  */
-std::vector<float> BertInferEngine::encode_single(const std::string& text)
+std::vector<float> BertInferEngine::encodeSingle(const std::string& text)
 {
     // 加锁：OrtSession::Run() 和下面三个共享缓冲区都不是线程安全的。
     // 加锁之后多线程调用不会崩，但会排队；要真并发请每线程一个引擎实例。
-    std::lock_guard<std::mutex> lock(infer_mutex_);
+    std::lock_guard<std::mutex> lock(inferMutex_);
 
     // ------------------------------------------------------------------
     // 第 1 步：分词
     // ------------------------------------------------------------------
-    std::vector<size_t> token_ids = tokenizer_.tokenize_full(text);
+    std::vector<size_t> tokenIds = tokenizer_.tokenize_full(text);
 
     // 兜底：正常分词结果至少应该有 [CLS] 和 [SEP]，万一为空就手工造一个空句，
     // 否则后面构造 0 长度张量会直接报错。
-    if (token_ids.empty()) {
-        token_ids.push_back(101);  // [CLS]
-        token_ids.push_back(102);  // [SEP]
+    if (tokenIds.empty()) {
+        tokenIds.push_back(101);  // [CLS]
+        tokenIds.push_back(102);  // [SEP]
     }
 
     // ------------------------------------------------------------------
@@ -290,11 +290,11 @@ std::vector<float> BertInferEngine::encode_single(const std::string& text)
     // ------------------------------------------------------------------
     // 模型最多吃 512 个位置（含 [CLS] / [SEP]），超了就把中间的词砍掉，
     // 并把末尾的 [SEP] 重新补上，保证序列仍然以 [SEP] 结尾。
-    size_t real_len = token_ids.size();
-    if (real_len > BERT_MAX_SEQ_LEN) {
-        real_len = BERT_MAX_SEQ_LEN;
-        token_ids.resize(BERT_MAX_SEQ_LEN - 1);
-        token_ids.push_back(102);  // 重新补 [SEP]
+    size_t realLen = tokenIds.size();
+    if (realLen > BERT_MAX_SEQ_LEN) {
+        realLen = BERT_MAX_SEQ_LEN;
+        tokenIds.resize(BERT_MAX_SEQ_LEN - 1);
+        tokenIds.push_back(102);  // 重新补 [SEP]
     }
 
     // ------------------------------------------------------------------
@@ -302,91 +302,91 @@ std::vector<float> BertInferEngine::encode_single(const std::string& text)
     // ------------------------------------------------------------------
     // 改之前这里恒等于 BERT_MAX_SEQ_LEN（512），也就是每次都跑满 512。
     // 改之后是「真实长度向上取整到 8」，短查询一般落在 8 或 16。
-    size_t infer_len = compute_infer_len(real_len);
+    size_t inferLen = computeInferLen(realLen);
 
     // ------------------------------------------------------------------
     // 第 4 步：填输入缓冲区
     // ------------------------------------------------------------------
-    fill_input_tensors(token_ids, real_len, infer_len);
+    fillInputTensors(tokenIds, realLen, inferLen);
 
     // ------------------------------------------------------------------
-    // 第 5 步：按 infer_len 构造三个输入张量
+    // 第 5 步：按 inferLen 构造三个输入张量
     // ------------------------------------------------------------------
-    // 形状是 {1, infer_len}，字节数也必须是 infer_len * 8。
-    // 缓冲区本身仍按 512 预留，这里只是「只用前面 infer_len 个」。
+    // 形状是 {1, inferLen}，字节数也必须是 inferLen * 8。
+    // 缓冲区本身仍按 512 预留，这里只是「只用前面 inferLen 个」。
     int64_t shape[2];
     shape[0] = 1;
-    shape[1] = static_cast<int64_t>(infer_len);
+    shape[1] = static_cast<int64_t>(inferLen);
 
-    const int shape_dim_count = 2;
-    size_t tensor_bytes = infer_len * sizeof(int64_t);
+    const int shapeDimCount = 2;
+    size_t tensorBytes = inferLen * sizeof(int64_t);
 
-    OrtValue* in_ids_raw = nullptr;
-    OrtValue* in_mask_raw = nullptr;
-    OrtValue* in_type_raw = nullptr;
+    OrtValue* inIdsRaw = nullptr;
+    OrtValue* inMaskRaw = nullptr;
+    OrtValue* inTypeRaw = nullptr;
 
-    check_status(
-        api_->CreateTensorWithDataAsOrtValue(mem_info_.get(), input_ids_buf_.data(),
-            tensor_bytes, shape, shape_dim_count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &in_ids_raw),
+    checkStatus(
+        api_->CreateTensorWithDataAsOrtValue(mem_info_.get(), inputIdsBuf_.data(),
+            tensorBytes, shape, shapeDimCount, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inIdsRaw),
         "创建 input_ids 张量失败");
-    ValuePtr in_ids(in_ids_raw, ValueDeleter{api_});
+    ValuePtr in_ids(inIdsRaw, ValueDeleter{api_});
 
-    check_status(
-        api_->CreateTensorWithDataAsOrtValue(mem_info_.get(), attn_mask_buf_.data(),
-            tensor_bytes, shape, shape_dim_count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &in_mask_raw),
+    checkStatus(
+        api_->CreateTensorWithDataAsOrtValue(mem_info_.get(), attnMaskBuf_.data(),
+            tensorBytes, shape, shapeDimCount, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inMaskRaw),
         "创建 attention_mask 张量失败");
-    ValuePtr in_mask(in_mask_raw, ValueDeleter{api_});
+    ValuePtr in_mask(inMaskRaw, ValueDeleter{api_});
 
-    check_status(
-        api_->CreateTensorWithDataAsOrtValue(mem_info_.get(), token_type_buf_.data(),
-            tensor_bytes, shape, shape_dim_count, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &in_type_raw),
+    checkStatus(
+        api_->CreateTensorWithDataAsOrtValue(mem_info_.get(), tokenTypeBuf_.data(),
+            tensorBytes, shape, shapeDimCount, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inTypeRaw),
         "创建 token_type_ids 张量失败");
-    ValuePtr in_type(in_type_raw, ValueDeleter{api_});
+    ValuePtr in_type(inTypeRaw, ValueDeleter{api_});
 
     // ------------------------------------------------------------------
     // 第 6 步：跑推理
     // ------------------------------------------------------------------
-    const OrtValue* input_tensors[3];
-    input_tensors[0] = in_ids.get();
-    input_tensors[1] = in_mask.get();
-    input_tensors[2] = in_type.get();
+    const OrtValue* inputTensors[3];
+    inputTensors[0] = in_ids.get();
+    inputTensors[1] = in_mask.get();
+    inputTensors[2] = in_type.get();
 
-    OrtValue* output_val_raw = nullptr;
-    check_status(
+    OrtValue* outputValRaw = nullptr;
+    checkStatus(
         api_->Run(session_.get(), nullptr,
-            input_names_, input_tensors, 3,
+            input_names_, inputTensors, 3,
             output_names_, 1,
-            &output_val_raw),
+            &outputValRaw),
         "模型推理失败");
-    ValuePtr output_val(output_val_raw, ValueDeleter{api_});
+    ValuePtr output_val(outputValRaw, ValueDeleter{api_});
 
     // ------------------------------------------------------------------
     // 第 7 步：取出 last_hidden_state
     // ------------------------------------------------------------------
-    float* output_data = nullptr;
-    check_status(
-        api_->GetTensorMutableData(output_val.get(), reinterpret_cast<void**>(&output_data)),
+    float* outputData = nullptr;
+    checkStatus(
+        api_->GetTensorMutableData(output_val.get(), reinterpret_cast<void**>(&outputData)),
         "获取输出数据失败");
 
     // ------------------------------------------------------------------
     // 第 8 步：Mean Pooling
     // ------------------------------------------------------------------
-    // 注意这里循环的是 real_len（真实 token 数），不是 infer_len。
-    // 因为 output_data 里 [real_len, infer_len) 那几行是 [PAD] 的输出，
+    // 注意这里循环的是 realLen（真实 token 数），不是 inferLen。
+    // 因为 outputData 里 [realLen, inferLen) 那几行是 [PAD] 的输出，
     // 虽然 attention_mask 已经把它们的影响屏蔽了，但平均时也不该算进去。
     std::vector<float> embedding(BERT_HIDDEN_SIZE, 0.0f);
-    float weight_sum = 0.0f;
+    float weightSum = 0.0f;
 
-    for (size_t i = 0; i < real_len; ++i) {
-        weight_sum = weight_sum + 1.0f;
-        size_t row_start = i * BERT_HIDDEN_SIZE;
+    for (size_t i = 0; i < realLen; ++i) {
+        weightSum = weightSum + 1.0f;
+        size_t rowStart = i * BERT_HIDDEN_SIZE;
         for (size_t j = 0; j < BERT_HIDDEN_SIZE; ++j) {
-            embedding[j] = embedding[j] + output_data[row_start + j];
+            embedding[j] = embedding[j] + outputData[rowStart + j];
         }
     }
 
-    if (weight_sum > 0.0f) {
-        float inv = 1.0f / weight_sum;
+    if (weightSum > 0.0f) {
+        float inv = 1.0f / weightSum;
         for (size_t j = 0; j < BERT_HIDDEN_SIZE; ++j) {
             embedding[j] = embedding[j] * inv;
         }

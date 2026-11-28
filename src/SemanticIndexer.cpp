@@ -168,8 +168,8 @@ SemanticIndexer::SemanticIndexer(const string& model_path, const string& vocab_p
         LOG_ERROR("SemanticIndexer: 创建表失败: %s", errMsg);
         sqlite3_free(errMsg);
     } else {
-        LOG_INFO("SemanticIndexer: 表结构就绪，embedding_dim=%zu, max_seq_len=%zu",
-                 engine_.dim(), engine_.max_seq_len());
+        LOG_INFO("SemanticIndexer: 表结构就绪，embedding_dim=%zu, maxSeqLen=%zu",
+                 engine_.dim(), engine_.maxSeqLen());
     }
 
     // ---- 兼容旧数据库：如果之前没有 title_embedding 列，加上 ----
@@ -498,7 +498,7 @@ void SemanticIndexer::buildIndex() {
  *   加一条兜底规则：分数相同时按 docId 升序。
  *   这样同一个查询、同一份数据，返回顺序永远一致，方便测试和对比。
  */
-static bool score_desc_then_id_asc(const std::pair<float, int>& left,
+static bool scoreDescThenIdAsc(const std::pair<float, int>& left,
                                    const std::pair<float, int>& right)
 {
     // 分数不同：分数高的排前面
@@ -602,10 +602,10 @@ json SemanticIndexer::find(const string& query, int topK) {
     int nReturn = (topK < 0 || topK >= nTotal) ? nTotal : topK;
 
     if (nReturn >= nTotal) {
-        std::sort(scoredIds.begin(), scoredIds.end(), score_desc_then_id_asc);
+        std::sort(scoredIds.begin(), scoredIds.end(), scoreDescThenIdAsc);
     } else {
         std::partial_sort(scoredIds.begin(), scoredIds.begin() + nReturn,
-            scoredIds.end(), score_desc_then_id_asc);
+            scoredIds.end(), scoreDescThenIdAsc);
     }
 
     // ---- 5. 第二阶段 SQL：只取前 topK 篇的完整数据 (title, url, content) ----

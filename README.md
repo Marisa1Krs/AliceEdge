@@ -10,12 +10,14 @@
 
 - [系统架构](#系统架构)
 - [项目目录结构](#项目目录结构)
+- [代码风格与约定](#代码风格与约定)
 - [环境要求](#环境要求)
 - [构建与运行](#构建与运行)
 - [配置文件](#配置文件)
 - [协议与 API](#协议与-api)
 - [客户端使用](#客户端使用)
 - [核心模块说明](#核心模块说明)
+- [性能基线](#性能基线)
 - [数据流](#数据流)
 - [技术原理](#技术原理)
 
@@ -101,8 +103,8 @@
           ▼                     ▼
  ┌──────────────────┐  ┌─────────────────────────────────────┐
  │ BERT 编码层       │  │  ┌─────────────────────────────┐   │
- │ query → 512维向量  │  │  │ BGE 引擎 (BERT)             │   │
- └────────┬─────────┘  │  │  query → 512维向量            │   │
+ │ query → 768维向量  │  │  │ BGE 引擎 (BERT)             │   │
+ └────────┬─────────┘  │  │  query → 768维向量            │   │
           │            │  │  SELECT title_embedding       │   │
           ▼            │  │  dot product → top50          │   │
  ┌──────────────────┐  │  │  提取词语 → 归一化 score_bge  │   │
@@ -168,7 +170,7 @@ search-engine/
 │   ├── InetAddress.h             # IP 地址封装
 │   ├── InferEngine.h             # BERT 推理引擎
 │   │                            # - BertInferEngine 类：ONNX Runtime 封装
-│   │                            # - encode_single() / encode_batch()
+│   │                            # - encodeSingle() / encodeBatch()
 │   ├── IVFIndex.h                # IVF 倒排文件索引（K-Means 聚类加速）
 │   │                            # - K-Means++ 初始化（固定种子 42）
 │   │                            # - 迭代训练（最多 50 轮）直到收敛
@@ -209,6 +211,39 @@ search-engine/
 ├── CMakeLists.txt                # 顶级 CMake 配置
 └── README.md                     # 本文件
 ```
+
+---
+
+## 代码风格与约定
+
+### 命名（统一小驼峰 / 大驼峰，不用 snake_case）
+
+| 类别 | 规则 | 示例 |
+|------|------|------|
+| 类 / 结构体 | 大驼峰 PascalCase | `BertInferEngine`、`SemanticIndexer`、`IVFIndex` |
+| 函数 / 方法 | 小驼峰 camelCase | `buildIndex()`、`searchCentroids()`、`encodeSingle()`、`computeInferLen()` |
+| 成员变量 | 小驼峰 + 尾部下划线 | `engine_`、`db_`、`ivfIndex_`、`inferMutex_` |
+| 局部变量 | 小驼峰 | `queryEmb`、`realLen`、`inferLen`、`tokens` |
+| 常量 | 全大写下划线 | `BERT_MAX_SEQ_LEN`、`BERT_HIDDEN_SIZE` |
+
+> `snake_case`（如 `encode_single`、`find_config_file`）属于早期写法，已在 2026-11 统一改为驼峰。
+> 新增代码请遵循上表，不要混用。
+
+### 注释
+
+- 函数头写 `@brief / @param / @return`
+- 注释解释「**为什么这么做**」，而不是复述「这行在做什么」
+- 遇到魔法数字、上限值、阈值，必须在旁边写清「这个值从哪来、能不能更小」
+
+### 并发
+
+- 能不引入锁就不引入；必须引入时，注释里写清「保护什么、代价是什么」
+- 共享可变状态（如 ORT Session、SQLite 连接）一律显式串行化，不靠「大概不会同时调用」
+
+### 构建
+
+- C++17 标准；压测前必须显式 `cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-O2 -march=native" ..`
+- 当前 `CMakeLists.txt` 强制 `Debug`，这是历史遗留，压测前务必覆盖
 
 ---
 
@@ -278,7 +313,7 @@ LD_LIBRARY_PATH=../model/onnxruntime_lib/lib ./server
 2. **启动 TCP 服务器 & 线程池**（此时 `g_serverReady = false`，客户端连接会被拒绝并提示"正在初始化"）
 3. 初始化 BERT 推理引擎（加载 model.onnx 到 ONNX Runtime）
 4. 打开/创建 SQLite 数据库，检查 `docs` 表中是否有数据
-5. **无数据时**：遍历 XML 语料 → BERT 编码为 512 维向量 → 写入 SQLite
+5. **无数据时**：遍历 XML 语料 → BERT 编码为 768 维向量 → 写入 SQLite
 6. **已有数据时**：跳过建库，直接提供服务
 7. `g_serverReady = true`，开始正常处理客户端请求
 
@@ -381,11 +416,11 @@ Accept: application/json
 | **全表扫描（降级）** | IVF 未训练或无文件 | O(N×dim) | 暴力遍历所有文档（首次建库回退） |
 
 搜索流程（IVF 加速模式）：
-1. 用 BERT 将查询编码为 512 维向量
+1. 用 BERT 将查询编码为 768 维向量
 2. 调用 [`IVFIndex::searchCentroids()`](include/IVFIndex.h) 找到最近的 nprobe 个簇
 3. 仅从这些簇中 `SELECT ... WHERE cluster_id IN (...)` 读取文档
 4. 计算查询向量与各文档向量的点积（余弦相似度）
-5. 按相似度降序排列，返回 Top-10
+5. 按相似度降序排列，默认返回 Top-10（`find()` 的 `topK` 参数默认 10；传 `-1` 返回全部候选）
 
 ---
 
@@ -528,8 +563,12 @@ Accept: application/json
 - **实现文件**: [`include/InferEngine.h`](include/InferEngine.h)（声明） + [`src/InferEngine.cpp`](src/InferEngine.cpp)（实现）
 - 封装 **ONNX Runtime C++ API**，加载 `model.onnx` 进行 CPU 推理
 - **`encode(text)`**: 接收字符串，返回 768 维 L2 归一化向量
-- **`encode_batch(texts)`**: 批量编码
+- **`encodeBatch(texts)`**: 批量编码（内部仍是逐条推理，不组 batch）
 - 内部使用 [`WordPieceTokenizer`](include/WordPieceTokenizer.hpp) 将文本转为 token IDs
+- **推理长度按真实 token 数**：输入张量 shape 是 `[1, realLen]`，不再固定 pad 到 512。
+  实测短查询 9.5 ms、24 字长句 24.5 ms；改前固定 512 时分别是 570 ms、568 ms
+- **线程安全**：内部用一把 `inferMutex_` 把 `OrtSession::Run()` 和共享输入缓冲区串行化。
+  多线程调用不会崩，但会排队；要真正并发请「每线程一个 `BertInferEngine` 实例」
 
 ### [`DictProducer`](include/DictProducer.h) — jieba 词典加载 + 编辑距离模糊匹配
 
@@ -580,6 +619,40 @@ Accept: application/json
 
 ---
 
+## 性能基线
+
+> 环境：i7-12650H 8 核 / 3.3 GB / 内核 6.14；语料 39,014 篇，768 维。
+> 测法：全局唯一 query（避开 LFU 缓存），每档 8 秒、每档重启服务。
+
+### 优化前后对比
+
+| 指标 | 优化前 | 优化后 | 说明 |
+|------|--------|--------|------|
+| 单请求 p50 | 200 ms | **18 ms** | 加 `cluster_id` 索引 + `find()` 默认 `topK=10` |
+| QPS 峰值 | 5 | **93** | 2 线程到顶，之后只涨延迟不涨吞吐 |
+| 响应体 | 185~357 KB | **2.5~3.1 KB** | 一次返回 636~1200 条 → 10 条 |
+| BERT 单条编码 | 570 ms | **9.5 ms** | `seq_len` 按真实 token 数，不再跑满 512 |
+| 首次建库 | 约 12.3 小时 | 约 13 分钟 | 同上 |
+| 并发 CPU 利用 | 1.18 核 | 2.9 核 | 8 核机器仍未打满 |
+
+### 已做的三处优化
+
+1. **BERT 按真实长度推理**（[`src/InferEngine.cpp`](src/InferEngine.cpp)）：输入 shape 从 `[1, 512]` 改为 `[1, realLen]`
+2. **`docs.cluster_id` 建索引**（[`sql/2026-11-28-add-cluster-index.sql`](sql/2026-11-28-add-cluster-index.sql)）：查询计划 `SCAN docs` → `SEARCH USING INDEX`
+3. **`find()` 默认 `topK=10`**（[`include/SemanticIndexer.h`](include/SemanticIndexer.h)）：一次只返回 10 条，不再把上千条正文读出来
+
+### 已知瓶颈（下一步）
+
+三个串行点还在，所以并发加不上去：
+
+1. `SemanticIndexer` 里只有一个 `sqlite3*` 连接，所有工作线程共用
+2. `encode()` 的全局推理锁 `inferMutex_`
+3. `threadPoolQueueSize = 4`，队列满会阻塞 Reactor
+
+两条路线：短期「每线程独立 SQLite 连接 + 推理去锁」，长期「向量搬出 SQLite（`vectors.bin` + SQ8 粗排 + io_uring 定向读）」。
+
+---
+
 ## 数据流
 
 ### 启动流程
@@ -609,8 +682,8 @@ main()
   │   └── 是 → buildIndex()
   │       ├─ 遍历 XML 文件
   │       ├─ stripHtml() 清理 HTML
-  │       ├─ BertInferEngine::encode_single() → 512维向量（content）
-  │       ├─ BertInferEngine::encode_single() → 512维向量（title）← title_embedding
+  │       ├─ BertInferEngine::encodeSingle() → 768维向量（content）
+  │       ├─ BertInferEngine::encodeSingle() → 768维向量（title）← title_embedding
   │       ├─ BEGIN TRANSACTION
   │       ├─ 逐条 INSERT INTO docs VALUES(?,?,?,?,?,?)
   │       ├─ COMMIT
@@ -648,10 +721,10 @@ handleHttpRequest(path, query, con)  ← 线程池异步处理
        │
        ├── path == "/search" 或 "/semantic"?
        │      └── 是 → SemanticIndexer::find()
-       │                 ├── BertInferEngine::encode_single(query)
+       │                 ├── BertInferEngine::encodeSingle(query)
        │                 │     ├── WordPieceTokenizer::tokenize()
        │                 │     ├── ONNX Runtime 推理
-       │                 │     └── L2 归一化 → 512维向量
+       │                 │     └── L2 归一化 → 768维向量
        │                 │
        │                 ├── ivfTrained_ == true?       ← 判断 IVF 模式
        │                 │      │
@@ -674,7 +747,7 @@ handleHttpRequest(path, query, con)  ← 线程池异步处理
        ├── path == "/suggest"?
        │      └── 是 → SemanticIndexer::suggest()
        │                 ├── BGE 引擎：
-       │                 │   ├── BertInferEngine::encode_single(query) → 512维向量
+       │                 │   ├── BertInferEngine::encodeSingle(query) → 768维向量
        │                 │   ├── SELECT title_embedding FROM docs
        │                 │   ├── dot product → top50 → 提取词语 → 归一化
        │                 │   └── score_bge ∈ [0, 1]
@@ -719,18 +792,18 @@ XML 语料文件（RSS feed）
        │
        ▼
 [ BERT 编码阶段 ]
- BertInferEngine::encode_single()
+ BertInferEngine::encodeSingle()
        │
        ├── WordPieceTokenizer::tokenize(text)
        │     └── "慢性病" → [CLS] 慢 性 病 [SEP]
        ├── ONNX Runtime 推理
-       │     └── 输入 shape [1, 128] token_ids → 输出 shape [1, 768]
+       │     └── 输入 shape [1, realLen] token_ids → 输出 shape [1, 768]（realLen = 真实 token 数）
        ├── 取最后一层 hidden_state 的均值池化
-       │     └── 768维 → 维度压缩 → 512维向量
+       │     └── 768维（BERT 输出） → mean pooling 均值池化 → 768维向量
        ├── L2 归一化 → 单位向量
        │
-       ├──[content 分支] → content_embedding (512维)
-       └──[title 分支]   → title_embedding  (512维)
+       ├──[content 分支] → content_embedding (768维)
+       └──[title 分支]   → title_embedding  (768维)
        │
        ▼
 [ SQLite 写入阶段 ]
@@ -805,7 +878,7 @@ XML 语料文件（RSS feed）
 | **同义词处理** | "电脑"搜不到"计算机" | "电脑"和"计算机"向量距离很近 |
 | **上下文理解** | 不支持（每个词独立统计） | 支持（Transformer 双向注意力） |
 | **预处理复杂度** | 加载 5+ 个词典文件 → 分词 → 去停用词 → TF-IDF | 直接输入原始文本 |
-| **向量维度** | 稀疏（词典大小，数万维） | 稠密（固定 512 维） |
+| **向量维度** | 稀疏（词典大小，数万维） | 稠密（固定 768 维） |
 | **检索方式** | 倒排索引 + 集合交集 | 向量点积 + 排序 |
 
 ### 为什么用 SQLite 替代文件 I/O？
@@ -821,7 +894,7 @@ XML 语料文件（RSS feed）
 
 ### 向量检索的数学原理
 
-1. **BERT 编码器**：将变长文本映射到固定 512 维浮点数向量空间
+1. **BERT 编码器**：将变长文本映射到固定 768 维浮点数向量空间
 2. **L2 归一化**：`v = v / ||v||`，使每个向量的欧几里得长度为 1
 3. **点积 = 余弦相似度**：当 `||A|| = ||B|| = 1` 时：
    - `cos(θ) = (A·B) / (||A||·||B||) = A·B`

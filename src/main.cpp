@@ -279,7 +279,7 @@ void onClose(const shared_ptr<TcpConnetion> &con)
  * 为什么不用 std::filesystem：这个判断只需要"能不能打开"，
  * 用 ifstream 一行就够，不引入额外依赖，也不会因为权限问题误判。
  */
-static bool file_can_open(const string& path)
+static bool fileCanOpen(const string& path)
 {
     if (path.empty()) {
         return false;
@@ -295,7 +295,7 @@ static bool file_can_open(const string& path)
  *      "/home/marisa/code1/AliceEdge/build/server" → "/home/marisa/code1/AliceEdge/build"
  *      "server"（没有斜杠）                      → "."
  */
-static string dirname_of(const string& path)
+static string dirnameOf(const string& path)
 {
     size_t pos = path.find_last_of('/');
     if (pos == string::npos) {
@@ -325,7 +325,7 @@ static string dirname_of(const string& path)
  *
  * @return 可用的配置路径；都找不到时返回空字符串
  */
-static string find_config_file(int argc, char* argv[])
+static string findConfigFile(int argc, char* argv[])
 {
     // 第 1 优先：命令行指定的路径，使用者说了算
     if (argc >= 2) {
@@ -339,12 +339,12 @@ static string find_config_file(int argc, char* argv[])
 
     // 第 4 优先：从可执行文件的位置往上找（用 ./build/server 启动时命中）
     if (argc >= 1 && argv[0] != NULL) {
-        string exe_dir = dirname_of(argv[0]);
-        candidates.push_back(exe_dir + "/../config/serch.conf");
+        string exeDir = dirnameOf(argv[0]);
+        candidates.push_back(exeDir + "/../config/serch.conf");
     }
 
     for (size_t i = 0; i < candidates.size(); ++i) {
-        if (file_can_open(candidates[i])) {
+        if (fileCanOpen(candidates[i])) {
             return candidates[i];
         }
     }
@@ -364,12 +364,12 @@ static string find_config_file(int argc, char* argv[])
  *
  * @param text     配置里读到的字符串
  * @param fallback 解析失败时使用的默认值
- * @param key_name 配置项名字（只用于打印报错）
+ * @param keyName 配置项名字（只用于打印报错）
  */
-static int to_int_or_default(const string& text, int fallback, const char* key_name)
+static int toIntOrDefault(const string& text, int fallback, const char* keyName)
 {
     if (text.empty()) {
-        std::cerr << "[配置] 缺少配置项 " << key_name
+        std::cerr << "[配置] 缺少配置项 " << keyName
                   << "，先使用默认值 " << fallback << std::endl;
         return fallback;
     }
@@ -377,7 +377,7 @@ static int to_int_or_default(const string& text, int fallback, const char* key_n
     try {
         return std::stoi(text);
     } catch (const std::exception& e) {
-        std::cerr << "[配置] 配置项 " << key_name << " 的值 \"" << text
+        std::cerr << "[配置] 配置项 " << keyName << " 的值 \"" << text
                   << "\" 不是合法整数，先使用默认值 " << fallback << std::endl;
         return fallback;
     }
@@ -388,7 +388,7 @@ int main(int argc, char* argv[])
     // ============================================================
     // 第 1 步：定位配置文件
     // ============================================================
-    string confPath = find_config_file(argc, argv);
+    string confPath = findConfigFile(argc, argv);
     if (confPath.empty()) {
         std::cerr << "[启动失败] 找不到配置文件 config/serch.conf" << std::endl;
         std::cerr << "  已尝试以下位置：" << std::endl;
@@ -428,8 +428,8 @@ int main(int argc, char* argv[])
         if (!logPathAbs.empty() && logPathAbs[0] != '/') {
             logPathAbs = projectRoot + "/" + logPathAbs;
         }
-        int logBufSize = to_int_or_default(cfg["logBufferSize"], 4096, "logBufferSize");
-        int logLevel   = to_int_or_default(cfg["logLevel"], 1, "logLevel");
+        int logBufSize = toIntOrDefault(cfg["logBufferSize"], 4096, "logBufferSize");
+        int logLevel   = toIntOrDefault(cfg["logLevel"], 1, "logLevel");
         mylog::init(logPathAbs, logBufSize, static_cast<LogLevel>(logLevel));
     }
     LOG_INFO("配置文件: %s", configAbsPath.c_str());
@@ -459,17 +459,17 @@ int main(int argc, char* argv[])
     //   这里提前把"必需项"逐个核对一遍，缺哪个就说哪个。
     {
         vector<string> requiredKeys = { "modelPath", "vocabPath", "sqliteDbPath" };
-        bool config_ok = true;
+        bool configOk = true;
 
         for (size_t i = 0; i < requiredKeys.size(); ++i) {
             string key = requiredKeys[i];
             if (cfg[key].empty()) {
                 std::cerr << "[配置] 缺少必需配置项: " << key << std::endl;
-                config_ok = false;
+                configOk = false;
             }
         }
 
-        if (!config_ok) {
+        if (!configOk) {
             std::cerr << "[启动失败] 配置文件不完整：" << configAbsPath.string() << std::endl;
             std::cerr << "  请对照 config/serch.conf 补齐上面列出的配置项后重试。" << std::endl;
             return 1;
@@ -498,12 +498,12 @@ int main(int argc, char* argv[])
     // ============================================================
     string serverIp = cfg["serverIp"];
     string serverPort = cfg["serverPort"];
-    int subLoopCount = to_int_or_default(cfg["subEventLoopCount"], 4, "subEventLoopCount");
+    int subLoopCount = toIntOrDefault(cfg["subEventLoopCount"], 4, "subEventLoopCount");
 
     server = new TcpServer(serverIp, serverPort, subLoopCount);
 
-    int threadCount = to_int_or_default(cfg["threadPoolThreadCount"], 4, "threadPoolThreadCount");
-    int queueSize = to_int_or_default(cfg["threadPoolQueueSize"], 64, "threadPoolQueueSize");
+    int threadCount = toIntOrDefault(cfg["threadPoolThreadCount"], 4, "threadPoolThreadCount");
+    int queueSize = toIntOrDefault(cfg["threadPoolQueueSize"], 64, "threadPoolQueueSize");
     tpool = new threadpool(threadCount, queueSize);
 
     server->setCallBack(onNewConnet, onMessage, onClose);

@@ -44,8 +44,8 @@ static const size_t BERT_HIDDEN_SIZE = 768;
 /**
  * @brief 推理时序列长度的「分桶粒度」（单位：token）
  *
- * 取 1 表示「用精确长度」：real_len 是多少就推理多少，一点 padding 都不加。
- * 取 8 表示「向上取整到 8 的倍数」：real_len = 3 时按 8 推理。
+ * 取 1 表示「用精确长度」：realLen 是多少就推理多少，一点 padding 都不加。
+ * 取 8 表示「向上取整到 8 的倍数」：realLen = 3 时按 8 推理。
  *
  * 为什么默认取 1（精确长度）：
  *   1. 语义最干净。[PAD] 虽然被 attention_mask 标成 0，但实测这个模型的 mask
@@ -65,7 +65,7 @@ static const size_t BERT_SEQ_LEN_BUCKET = 1;
  * @brief 推理时序列长度的下限（单位：token）
  *
  * 取 1 表示不设下限（真实多长就多长）。只有极端的空输入才会走到兜底逻辑，
- * 那种情况在 encode_single() 里已经补了 [CLS] + [SEP]。
+ * 那种情况在 encodeSingle() 里已经补了 [CLS] + [SEP]。
  */
 static const size_t BERT_MIN_INFER_SEQ_LEN = 1;
 
@@ -94,7 +94,7 @@ static const size_t BERT_MIN_INFER_SEQ_LEN = 1;
  *
  * @note 线程安全说明（已在 2026-11 修正）：
  *   OrtSession::Run() 内部有状态，不能多线程同时调用；本类的输入缓冲区也是共享的。
- *   因此 encode() / encode_batch() 内部统一用一把 std::mutex（infer_mutex_）串行化。
+ *   因此 encode() / encodeBatch() 内部统一用一把 std::mutex（inferMutex_）串行化。
  *   也就是说：多线程调用是「安全」的，但会排队执行（不会崩，但不会变快）。
  *
  *   如果将来真要让多个线程同时推理，正确做法是「每线程一个 BertInferEngine 实例」
@@ -136,13 +136,13 @@ public:
      * @param texts  输入文本数组
      * @return std::vector<std::vector<float>>  每个文本对应的 768 维句向量
      */
-    std::vector<std::vector<float>> encode_batch(const std::vector<std::string>& texts);
+    std::vector<std::vector<float>> encodeBatch(const std::vector<std::string>& texts);
 
     /// 获取 embedding 维度
     size_t dim() const { return BERT_HIDDEN_SIZE; }
 
     /// 获取最大序列长度
-    size_t max_seq_len() const { return BERT_MAX_SEQ_LEN; }
+    size_t maxSeqLen() const { return BERT_MAX_SEQ_LEN; }
 
 private:
     // ============================================================
@@ -202,38 +202,38 @@ private:
     /**
      * @brief 检查 OrtStatus，失败时抛出异常
      */
-    static void check_status(OrtStatus* status, const std::string& msg);
+    static void checkStatus(OrtStatus* status, const std::string& msg);
 
     /**
      * @brief 对单条文本执行完整推理，返回归一化句向量
      */
-    std::vector<float> encode_single(const std::string& text);
+    std::vector<float> encodeSingle(const std::string& text);
 
     /**
      * @brief 计算「本次推理实际要用的序列长度」
-     * @param real_len  真实 token 数（含 [CLS] / [SEP]）
+     * @param realLen  真实 token 数（含 [CLS] / [SEP]）
      * @return 经过「夹到上限 → 向上取整到桶 → 夹到下限」之后的长度
      *
      * 为什么单独抽成一个函数：
      *   长度计算规则将来可能要调（比如换成 16 的桶），抽出来只改一处，
      *   而且可以单独写测试验证边界（0、1、7、8、9、512、513）。
      */
-    size_t compute_infer_len(size_t real_len) const;
+    size_t computeInferLen(size_t realLen) const;
 
     /**
      * @brief 把 token 填进三个输入缓冲区（input_ids / attention_mask / token_type_ids）
-     * @param token_ids  分词结果
-     * @param real_len   真实 token 数
-     * @param infer_len  本次推理要用的长度（>= real_len）
+     * @param tokenIds  分词结果
+     * @param realLen   真实 token 数
+     * @param inferLen  本次推理要用的长度（>= realLen）
      *
      * 约定：
-     *   - [0, real_len)      填真实 token，attention_mask = 1
-     *   - [real_len, infer_len) 填 0（即 [PAD]），attention_mask = 0
+     *   - [0, realLen)      填真实 token，attention_mask = 1
+     *   - [realLen, inferLen) 填 0（即 [PAD]），attention_mask = 0
      *   - token_type_ids 全 0（单句任务不需要区分句子 A/B）
      */
-    void fill_input_tensors(const std::vector<size_t>& token_ids,
-                            size_t real_len,
-                            size_t infer_len);
+    void fillInputTensors(const std::vector<size_t>& tokenIds,
+                            size_t realLen,
+                            size_t inferLen);
 
     // ============================================================
     // 成员变量
@@ -250,10 +250,10 @@ private:
     const char* input_names_[3]  = {};                 ///< 输入张量名称
     const char* output_names_[1] = {};                 ///< 输出张量名称
 
-    // 输入缓冲区（按 BERT_MAX_SEQ_LEN 一次性预留，之后每次只改前 infer_len 个元素）
-    std::vector<int64_t> input_ids_buf_;   ///< input_ids 缓冲区
-    std::vector<int64_t> attn_mask_buf_;   ///< attention_mask 缓冲区
-    std::vector<int64_t> token_type_buf_;  ///< token_type_ids 缓冲区
+    // 输入缓冲区（按 BERT_MAX_SEQ_LEN 一次性预留，之后每次只改前 inferLen 个元素）
+    std::vector<int64_t> inputIdsBuf_;   ///< input_ids 缓冲区
+    std::vector<int64_t> attnMaskBuf_;   ///< attention_mask 缓冲区
+    std::vector<int64_t> tokenTypeBuf_;  ///< token_type_ids 缓冲区
 
     /**
      * @brief 推理互斥锁
@@ -264,7 +264,7 @@ private:
      *   3. 输出的 OrtValue 生命周期
      * 代价是所有推理串行执行；换来的是「多线程调用不会崩」。
      */
-    mutable std::mutex infer_mutex_;
+    mutable std::mutex inferMutex_;
 };
 
 #endif // INFER_ENGINE_HPP
