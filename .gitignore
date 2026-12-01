@@ -99,3 +99,11 @@ model/model_fp32.onnx
 # 压测与实验程序的编译产物
 bench_shard
 bench_minibatch
+
+# 语料生产与压测用的 Python 脚本（本地工具，不进版本库）
+tools/*.py
+perf_conc.py
+perf_run.py
+
+# 模型目录体积过大，按需自行导出
+m3e-base-onnx/
