@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>分片检索与 io_uring 的适用边界</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --paper:#f5f5f5; --paper-2:#ffffff; --ink:#2d3142; --muted:#4f5d75;
+    --soft:#7a8399; --rule:rgba(45,49,66,0.12); --accent:#eb6c36;
+    --good:#2f7a4d; --bad:#b4462f; --blue:#2e5aa8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0 auto;max-width:1360px;padding:56px 48px 40px;background:var(--paper);
+       color:var(--ink);font-family:'Geist',-apple-system,'Microsoft YaHei',sans-serif}
+  .eyebrow{font-family:'Geist Mono',monospace;font-size:10px;letter-spacing:.18em;
+           text-transform:uppercase;color:var(--soft);margin:0 0 12px}
+  h1{font-family:'Instrument Serif',serif;font-size:40px;font-weight:400;line-height:1.15;
+     margin:0 0 12px;letter-spacing:-.01em}
+  .sub{font-size:13px;color:var(--muted);line-height:1.65;max-width:960px;margin:0 0 8px}
+  .sub code{font-family:'Geist Mono',monospace;font-size:12px;color:var(--ink);
+            background:rgba(45,49,66,.06);padding:1px 5px;border-radius:3px}
+  figure{margin:36px 0 0}
+  svg{width:100%;height:auto;display:block}
+  figcaption{font-family:'Geist Mono',monospace;font-size:10px;color:var(--soft);
+             margin-top:10px;letter-spacing:.04em}
+  table{width:100%;border-collapse:collapse;margin-top:34px;font-size:12px}
+  th,td{padding:9px 12px;text-align:right;border-bottom:1px solid var(--rule)}
+  th{font-family:'Geist Mono',monospace;font-size:10px;letter-spacing:.1em;
+     text-transform:uppercase;color:var(--soft);font-weight:500}
+  th:first-child,td:first-child{text-align:left}
+  td{font-family:'Geist Mono',monospace;font-variant-numeric:tabular-nums;color:var(--muted)}
+  td:first-child{font-family:'Geist',sans-serif;color:var(--ink)}
+  tr.total td{font-weight:600;color:var(--ink);border-bottom:2px solid var(--ink)}
+  .good{color:var(--good)} .bad{color:var(--bad)}
+  .cards{display:grid;grid-template-columns:1fr 1fr 1fr;gap:20px;margin-top:40px}
+  .card{background:var(--paper-2);border:1px solid var(--rule);border-radius:6px;padding:20px}
+  .card .eyebrow{margin-bottom:10px}
+  .card h3{font-size:14px;font-weight:600;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block;flex:0 0 auto}
+  .dot.coral{background:var(--accent)} .dot.ink{background:var(--ink)} .dot.good{background:var(--good)}
+  .card p{font-size:12px;color:var(--muted);line-height:1.65;margin:0 0 8px}
+  .card p:last-child{margin-bottom:0}
+  .card code{font-family:'Geist Mono',monospace;font-size:11px;color:var(--ink);
+             background:rgba(45,49,66,.06);padding:1px 4px;border-radius:3px}
+  footer{margin-top:44px;padding-top:16px;border-top:1px solid var(--rule);
+         font-family:'Geist Mono',monospace;font-size:10px;color:var(--soft);
+         display:flex;justify-content:space-between;letter-spacing:.04em}
+</style>
+</head>
+<body>
+
+<p class="eyebrow">Sharded retrieval · io_uring applicability · 530,449 docs / 4 shards</p>
+<h1>什么时候 io_uring 才有用</h1>
+<p class="sub">
+  同样一套代码，在「码常驻内存」时 io_uring 是负优化，在「码必须从磁盘按需读」时快 2~4 倍。
+  差别只有一个变量：<strong>一次查询要发多少次随机读</strong>。数据来自
+  <code>bench_shard</code>，4 片 × 132,612 条，质心共 8 MB 常驻，码按需读，
+  每轮查询前用 <code>posix_fadvise(DONTNEED)</code> 踢掉页缓存。
+</p>
+
+<figure>
+<svg role="img" aria-labelledby="sh-title sh-desc" viewBox="0 0 1280 760">
+  <title id="sh-title">分片检索的三种取码模式对比，以及 io_uring 的适用边界</title>
+  <desc id="sh-desc">
+    上图展示 4 个分片的布局：每片的 IVF 质心常驻内存，向量码按需从磁盘读。
+    中图对比每片 10 簇和每片 100 簇两种规模下，常驻内存、串行 pread、并行 io_uring 三种取码方式的耗时：
+    每片 10 簇时 pread 需 1785 毫秒而 io_uring 只需 429 毫秒，快 4.2 倍；
+    每片 100 簇时 pread 需 1553 毫秒而 io_uring 需 825 毫秒，快 2.0 倍。
+    下图说明分片的真实代价：为了达到单库的召回需要 9 倍候选，延迟从 50 毫秒涨到 825 毫秒。
+  </desc>
+
+  <rect width="1280" height="760" fill="#f5f5f5"/>
+
+  <!-- ================= 分片布局示意 ================= -->
+  <text x="40" y="34" font-family="'Geist Mono',monospace" font-size="10"
+        fill="#7a8399" letter-spacing="0.16em">SHARD LAYOUT</text>
+
+  <!-- 4 个分片 -->
+  <g>
+    <!-- shard 0 -->
+    <rect x="40" y="54" width="290" height="120" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+    <text x="56" y="78" font-family="'Geist',sans-serif" font-size="12" font-weight="600" fill="#2d3142">shard_0</text>
+    <text x="56" y="96" font-family="'Geist Mono',monospace" font-size="10" fill="#7a8399">132,613 条</text>
+    <rect x="56" y="108" width="258" height="24" fill="#2f7a4d" opacity="0.16"/>
+    <text x="66" y="124" font-family="'Geist Mono',monospace" font-size="10" fill="#2f7a4d">质心 1.97 MB 常驻内存</text>
+    <rect x="56" y="138" width="258" height="24" fill="#eb6c36" opacity="0.14"/>
+    <text x="66" y="154" font-family="'Geist Mono',monospace" font-size="10" fill="#c4571f">码 97 MB 按需从磁盘读</text>
+
+    <!-- shard 1 -->
+    <rect x="346" y="54" width="290" height="120" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+    <text x="362" y="78" font-family="'Geist',sans-serif" font-size="12" font-weight="600" fill="#2d3142">shard_1</text>
+    <text x="362" y="96" font-family="'Geist Mono',monospace" font-size="10" fill="#7a8399">132,612 条</text>
+    <rect x="362" y="108" width="258" height="24" fill="#2f7a4d" opacity="0.16"/>
+    <text x="372" y="124" font-family="'Geist Mono',monospace" font-size="10" fill="#2f7a4d">质心 1.97 MB 常驻内存</text>
+    <rect x="362" y="138" width="258" height="24" fill="#eb6c36" opacity="0.14"/>
+    <text x="372" y="154" font-family="'Geist Mono',monospace" font-size="10" fill="#c4571f">码 97 MB 按需从磁盘读</text>
+
+    <!-- shard 2 -->
+    <rect x="652" y="54" width="290" height="120" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+    <text x="668" y="78" font-family="'Geist',sans-serif" font-size="12" font-weight="600" fill="#2d3142">shard_2</text>
+    <text x="668" y="96" font-family="'Geist Mono',monospace" font-size="10" fill="#7a8399">132,612 条</text>
+    <rect x="668" y="108" width="258" height="24" fill="#2f7a4d" opacity="0.16"/>
+    <text x="678" y="124" font-family="'Geist Mono',monospace" font-size="10" fill="#2f7a4d">质心 1.97 MB 常驻内存</text>
+    <rect x="668" y="138" width="258" height="24" fill="#eb6c36" opacity="0.14"/>
+    <text x="678" y="154" font-family="'Geist Mono',monospace" font-size="10" fill="#c4571f">码 97 MB 按需从磁盘读</text>
+
+    <!-- shard 3 -->
+    <rect x="958" y="54" width="290" height="120" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+    <text x="974" y="78" font-family="'Geist',sans-serif" font-size="12" font-weight="600" fill="#2d3142">shard_3</text>
+    <text x="974" y="96" font-family="'Geist Mono',monospace" font-size="10" fill="#7a8399">132,612 条</text>
+    <rect x="974" y="108" width="258" height="24" fill="#2f7a4d" opacity="0.16"/>
+    <text x="984" y="124" font-family="'Geist Mono',monospace" font-size="10" fill="#2f7a4d">质心 1.97 MB 常驻内存</text>
+    <rect x="974" y="138" width="258" height="24" fill="#eb6c36" opacity="0.14"/>
+    <text x="984" y="154" font-family="'Geist Mono',monospace" font-size="10" fill="#c4571f">码 97 MB 按需从磁盘读</text>
+  </g>
+
+  <text x="40" y="196" font-family="'Geist Mono',monospace" font-size="10" fill="#7a8399">
+    每片独立 IVF（K=500）· 质心共 8 MB 常驻 · 码共 389 MB 不常驻
+  </text>
+
+  <!-- ================= 读码耗时对比 ================= -->
+  <text x="40" y="238" font-family="'Geist Mono',monospace" font-size="10"
+        fill="#7a8399" letter-spacing="0.16em">读码耗时 · 冷缓存 · 对数刻度</text>
+
+  <!-- 对数刻度：x=200 起，1ms -> 0，10000ms -> 800px => 200px/decade
+       resident16.5→x=419  pread1785→x=787  uring429→x=614
+       resident296→x=646  pread1553→x=780  uring825→x=673 -->
+  <g font-family="'Geist Mono',monospace" font-size="9" fill="#7a8399">
+    <text x="200" y="270" text-anchor="middle">1</text>
+    <text x="400" y="270" text-anchor="middle">10</text>
+    <text x="600" y="270" text-anchor="middle">100</text>
+    <text x="800" y="270" text-anchor="middle">1000</text>
+    <text x="1000" y="270" text-anchor="middle">10000 ms</text>
+  </g>
+  <g stroke="rgba(45,49,66,0.10)" stroke-width="0.8">
+    <line x1="200" y1="280" x2="200" y2="460"/>
+    <line x1="400" y1="280" x2="400" y2="460"/>
+    <line x1="600" y1="280" x2="600" y2="460"/>
+    <line x1="800" y1="280" x2="800" y2="460"/>
+    <line x1="1000" y1="280" x2="1000" y2="460"/>
+  </g>
+
+  <!-- 组 1：每片 10 簇 -->
+  <text x="40" y="300" font-family="'Geist',sans-serif" font-size="11" fill="#4f5d75">每片 10 簇</text>
+  <text x="40" y="314" font-family="'Geist Mono',monospace" font-size="9" fill="#7a8399">10,536 次读</text>
+
+  <rect x="200" y="288" width="219" height="14" fill="#2f7a4d" opacity="0.55"/>
+  <text x="428" y="299" font-family="'Geist Mono',monospace" font-size="10" fill="#2f7a4d">resident 7.95</text>
+
+  <rect x="200" y="308" width="587" height="14" fill="#2d3142" opacity="0.45"/>
+  <text x="796" y="319" font-family="'Geist Mono',monospace" font-size="10" fill="#b4462f">pread 1775.96</text>
+
+  <rect x="200" y="328" width="414" height="14" fill="#eb6c36"/>
+  <text x="622" y="339" font-family="'Geist Mono',monospace" font-size="10" font-weight="600" fill="#eb6c36">io_uring 420.38</text>
+  <text x="1040" y="339" font-family="'Geist Mono',monospace" font-size="11" font-weight="600" fill="#2f7a4d">4.2×</text>
+
+  <!-- 组 2：每片 100 簇 -->
+  <text x="40" y="386" font-family="'Geist',sans-serif" font-size="11" fill="#4f5d75">每片 100 簇</text>
+  <text x="40" y="400" font-family="'Geist Mono',monospace" font-size="9" fill="#7a8399">113,471 次读</text>
+
+  <rect x="200" y="374" width="446" height="14" fill="#2f7a4d" opacity="0.55"/>
+  <text x="654" y="385" font-family="'Geist Mono',monospace" font-size="10" fill="#2f7a4d">resident 208.69</text>
+
+  <rect x="200" y="394" width="580" height="14" fill="#2d3142" opacity="0.45"/>
+  <text x="788" y="405" font-family="'Geist Mono',monospace" font-size="10" fill="#b4462f">pread 1472.60</text>
+
+  <rect x="200" y="414" width="473" height="14" fill="#eb6c36"/>
+  <text x="681" y="425" font-family="'Geist Mono',monospace" font-size="10" font-weight="600" fill="#eb6c36">io_uring 744.16</text>
+  <text x="1040" y="425" font-family="'Geist Mono',monospace" font-size="11" font-weight="600" fill="#2f7a4d">2.0×</text>
+
+  <!-- ================= 权衡条 ================= -->
+  <text x="40" y="500" font-family="'Geist Mono',monospace" font-size="10"
+        fill="#7a8399" letter-spacing="0.16em">THE REAL TRADE-OFF · 召回 10/14 的前提</text>
+
+  <!-- 内存 vs 延迟 -->
+  <text x="40" y="534" font-family="'Geist',sans-serif" font-size="11" fill="#4f5d75">单库常驻</text>
+  <rect x="200" y="522" width="200" height="16" fill="#2f7a4d" opacity="0.5"/>
+  <text x="410" y="534" font-family="'Geist Mono',monospace" font-size="10" fill="#4f5d75">内存 389 MB</text>
+  <rect x="640" y="522" width="25" height="16" fill="#2d3142" opacity="0.55"/>
+  <text x="675" y="534" font-family="'Geist Mono',monospace" font-size="10" fill="#4f5d75">延迟 50 ms</text>
+
+  <text x="40" y="570" font-family="'Geist',sans-serif" font-size="11" fill="#4f5d75">分片 + io_uring</text>
+  <rect x="200" y="558" width="4" height="16" fill="#2f7a4d" opacity="0.5"/>
+  <text x="214" y="570" font-family="'Geist Mono',monospace" font-size="10" fill="#4f5d75">内存 8 MB</text>
+  <rect x="640" y="558" width="412" height="16" fill="#eb6c36" opacity="0.85"/>
+  <text x="820" y="570" font-family="'Geist Mono',monospace" font-size="10" font-weight="600" fill="#ffffff">延迟 825 ms</text>
+  <text x="1062" y="570" font-family="'Geist Mono',monospace" font-size="11" font-weight="600" fill="#b4462f">16.5×</text>
+
+  <text x="200" y="600" font-family="'Geist Mono',monospace" font-size="9" fill="#7a8399">← 内存占用（条长表示大小）</text>
+  <text x="640" y="600" font-family="'Geist Mono',monospace" font-size="9" fill="#7a8399">← 延迟（条长表示大小，1 px = 2 ms）</text>
+
+  <!-- ================= 判断标准 ================= -->
+  <rect x="40" y="624" width="1200" height="86" rx="6" fill="#ffffff" stroke="rgba(45,49,66,0.16)"/>
+  <text x="60" y="650" font-family="'Geist Mono',monospace" font-size="10"
+        fill="#7a8399" letter-spacing="0.14em">DECISION RULE</text>
+  <text x="60" y="676" font-family="'Geist',sans-serif" font-size="13" fill="#2d3142">
+    io_uring 的收益 = <tspan font-family="'Geist Mono',monospace" font-weight="600">随机读次数 × 单次寻道代价</tspan>，与「用了它」无关
+  </text>
+  <text x="60" y="698" font-family="'Geist',sans-serif" font-size="12" fill="#4f5d75">
+    码常驻内存 → 随机读 0 次 → 收益为负（每请求开销 12 µs vs pread 的 6 µs）
+  </text>
+  <text x="60" y="716" font-family="'Geist',sans-serif" font-size="12" fill="#4f5d75">
+    码需从磁盘读 → 上万次散落随机读 → 收益 2~4 倍，且读得越分散收益越大
+  </text>
+</svg>
+<figcaption>对数刻度：1 ms 对应 0 px，每十倍 200 px。resident 模式读码不是 0 而是从内存拷贝，故仍有耗时。</figcaption>
+</figure>
+
+<table>
+  <thead>
+    <tr><th>场景</th><th>候选数</th><th>读量</th><th>resident</th><th>pread</th><th>io_uring</th><th>加速</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>每片 10 簇</td><td>10,536</td><td>7.7 MB</td><td>16.50</td><td>1784.63</td><td><strong>428.80</strong></td><td class="good">4.2×</td></tr>
+    <tr><td>每片 100 簇</td><td>113,471</td><td>83 MB</td><td>296.05</td><td>1553.16</td><td><strong>825.15</strong></td><td class="good">2.0×</td></tr>
+    <tr class="total"><td>单库（对照，不用分片）</td><td>11,400</td><td>0</td><td>50 ms（端到端）</td><td>—</td><td>—</td><td>—</td></tr>
+  </tbody>
+</table>
+
+<div class="cards">
+  <div class="card">
+    <p class="eyebrow">What won</p>
+    <h3><span class="dot good"></span>io_uring 在散落读上赢 4.2 倍</h3>
+    <p>10,536 个 768 字节的小块散落在 388 MB 的文件里。`pread` 单次 0.169 ms（一次物理寻道），io_uring 单次 0.040 ms。</p>
+    <p>队列深度 512 把「1 万次串行寻道」折叠成 21 批并行。</p>
+  </div>
+  <div class="card">
+    <p class="eyebrow">What it cost</p>
+    <h3><span class="dot coral"></span>分片本身要 9 倍候选</h3>
+    <p>要达到单库召回（10/14），分片每片得选 100 个簇 → 101,235 条候选，是单库 11,400 的 9 倍。</p>
+    <p>因为每片只对局部 13 万条聚类，语义空间被切碎。这是分布式检索的固有代价。</p>
+  </div>
+  <div class="card">
+    <p class="eyebrow">Verdict</p>
+    <h3><span class="dot ink"></span>当前规模默认关闭</h3>
+    <p>53 万条的码 389 MB 装得下 3.3 GB 内存，单库常驻 50 ms 完胜分片的 825 ms。</p>
+    <p>分片 + io_uring 只在「码 7.7 GB 装不进内存」的千万级成立，`useShards` 默认 0。</p>
+  </div>
+</div>
+
+<footer>
+  <span>数据源 bench_shard -cold · 每轮 posix_fadvise(DONTNEED) 踢页缓存</span>
+  <span>4 片 × 132,612 条 · K=500/片 · 质心 8 MB 常驻 · 码 389 MB 按需</span>
+</footer>
+
+</body>
+</html>
