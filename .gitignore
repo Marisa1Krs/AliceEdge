@@ -95,3 +95,7 @@ bak/
 
 # FP32 模型（388 MB）：太大不进版本库，需要时从 BAAI/bge-base-zh-v1.5 自行导出
 model/model_fp32.onnx
+
+# 压测与实验程序的编译产物
+bench_shard
+bench_minibatch

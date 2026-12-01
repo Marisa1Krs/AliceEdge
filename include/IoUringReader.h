@@ -53,14 +53,16 @@ public:
      * @param path       文件路径
      * @param queueDepth 队列深度（至少覆盖一次要提交的请求数，否则内部会分批）
      */
-    bool init(const std::string& path, unsigned queueDepth = 512)
+    /**
+     * @brief 只建环、不打开文件
+     *
+     * 分片场景下一次查询要读多个不同的 fd（每个分片一个文件）。
+     * io_uring 的每个 SQE 自带 fd 字段，所以「一个环 + 多个 fd」是原生支持的，
+     * 没必要为每个分片建一个环。这个接口就是给那种用法准备的：
+     *   先 initRing() 建环，再用 readBatchIntoForFd(fd, ...) 指定要读哪个文件。
+     */
+    bool initRing(unsigned queueDepth = 512)
     {
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) {
-            std::fprintf(stderr, "[IoUring] 打开文件失败: %s\n", path.c_str());
-            return false;
-        }
-
         struct io_uring_params p;
         std::memset(&p, 0, sizeof(p));
         ringFd_ = static_cast<int>(::syscall(__NR_io_uring_setup, queueDepth, &p));
@@ -116,6 +118,17 @@ public:
         depth_ = *sqEntries_;
         ready_ = true;
         return true;
+    }
+
+    /** @brief 打开单个文件并建环（单文件场景的便捷入口） */
+    bool init(const std::string& path, unsigned queueDepth = 512)
+    {
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) {
+            std::fprintf(stderr, "[IoUring] 打开文件失败: %s\n", path.c_str());
+            return false;
+        }
+        return initRing(queueDepth);
     }
 
     bool isReady() const { return ready_; }
@@ -189,6 +202,101 @@ public:
             const size_t batch = std::min(static_cast<size_t>(depth_), n - done);
             if (!submitAndWaitInto(fileOffsets, lengths, bufOffsets, buffer, done, batch)) {
                 return false;
+            }
+            done += batch;
+        }
+        return true;
+    }
+
+    /**
+     * @brief 变长批量读，但读的是「指定的 fd」而不是构造时那个
+     *
+     * 【为什么需要】
+     *   分片架构下一次查询要同时读 4 个分片的 sq8 文件，
+     *   每个分片是独立的 fd。io_uring 的每个 SQE 自带 fd 字段，
+     *   所以完全可以「同一个环、不同 fd」混着提交。
+     *   这里按分片分组调用，每组内部是自己那个 fd，跨组共用同一个环。
+     */
+    bool readBatchIntoForFd(int fileFd,
+                            const std::vector<off_t>& fileOffsets,
+                            const std::vector<uint32_t>& lengths,
+                            const std::vector<size_t>& bufOffsets,
+                            std::vector<char>& buffer)
+    {
+        if (!ready_) {
+            return false;
+        }
+        const size_t n = fileOffsets.size();
+        if (n == 0) {
+            return true;
+        }
+        if (lengths.size() != n || bufOffsets.size() != n) {
+            return false;
+        }
+        std::lock_guard<std::mutex> ringLock(ringMutex_);
+
+        size_t done = 0;
+        while (done < n) {
+            const size_t batch = std::min(static_cast<size_t>(depth_), n - done);
+
+            unsigned head = *sqHead_;
+            unsigned tail = *sqTail_;
+            unsigned space = *sqEntries_ - (tail - head);
+            if (batch > space) {
+                ::syscall(__NR_io_uring_enter, ringFd_, tail - head, 0, 0, nullptr, 0);
+                head = *sqHead_;
+                tail = *sqTail_;
+                space = *sqEntries_ - (tail - head);
+                if (batch > space) {
+                    return false;
+                }
+            }
+
+            for (size_t i = 0; i < batch; ++i) {
+                const size_t k = done + i;
+                const unsigned idx = tail & *sqMask_;
+                struct io_uring_sqe* sqe = &sqes_[idx];
+                std::memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode    = IORING_OP_READ;
+                sqe->fd        = fileFd;          // ← 用调用方指定的 fd
+                sqe->off       = fileOffsets[k];
+                sqe->addr      = reinterpret_cast<uint64_t>(buffer.data() + bufOffsets[k]);
+                sqe->len       = lengths[k];
+                sqe->user_data = static_cast<uint64_t>(k);
+                sqArray_[idx]  = idx;
+                ++tail;
+            }
+            *sqTail_ = tail;
+
+            int ret = static_cast<int>(::syscall(__NR_io_uring_enter, ringFd_,
+                                                 static_cast<unsigned>(batch), 0,
+                                                 IORING_ENTER_GETEVENTS, nullptr, 0));
+            if (ret < 0) {
+                std::fprintf(stderr, "[IoUring] enter 失败: %s\n", std::strerror(errno));
+                return false;
+            }
+
+            size_t reaped = 0;
+            while (reaped < batch) {
+                unsigned h2 = *cqHead_;
+                if (h2 == *cqTail_) {
+                    int r2 = static_cast<int>(::syscall(__NR_io_uring_enter, ringFd_, 0, 0,
+                                                        IORING_ENTER_GETEVENTS, nullptr, 0));
+                    if (r2 < 0) {
+                        return false;
+                    }
+                    continue;
+                }
+                while (h2 != *cqTail_) {
+                    const struct io_uring_cqe* cqe = &cqes_[h2 & *cqMask_];
+                    if (cqe->res < 0) {
+                        std::fprintf(stderr, "[IoUring] 读失败 res=%d\n", cqe->res);
+                        return false;
+                    }
+                    ++reaped;
+                    ++h2;
+                }
+                *cqHead_ = h2;
             }
             done += batch;
         }

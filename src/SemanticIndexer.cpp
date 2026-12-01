@@ -194,6 +194,69 @@ SemanticIndexer::SemanticIndexer(const string& model_path, const string& vocab_p
         }
     }
 
+    // ---- 分片检索层（可选，默认关闭）----
+    //   useShards=1 时才初始化。当前 53 万条用常驻内存更快，
+    //   这个开关是为「库涨到千万级、码装不进内存」预留的。
+    {
+        auto cfg = _conf.getConfigMap();
+        auto getc = [&cfg](const char* k) -> std::string {
+            auto it = cfg.find(k);
+            return (it == cfg.end()) ? std::string() : it->second;
+        };
+        if (getc("useShards") == "1") {
+            int nShard = 4;
+            std::string sc = getc("shardCount");
+            if (!sc.empty()) {
+                nShard = std::atoi(sc.c_str());
+            }
+            std::string np = getc("shardNprobe");
+            if (!np.empty()) {
+                shardNprobe_ = std::atoi(np.c_str());
+            }
+            std::string srcStr = getc("shardCodeSource");
+            if (srcStr == "resident") {
+                shardSrc_ = shard::CodeSource::Resident;
+            } else if (srcStr == "pread") {
+                shardSrc_ = shard::CodeSource::Pread;
+            } else {
+                shardSrc_ = shard::CodeSource::Uring;
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            if (shardedIndex_.open(getc("shardDataDir").empty() ? "data" : getc("shardDataDir"), nShard)) {
+                if (shardSrc_ == shard::CodeSource::Resident) {
+                    shardedIndex_.loadResidentAll();
+                }
+                shardEnabled_ = true;
+                double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                LOG_INFO("SemanticIndexer: 分片检索已启用 —— %zu 片 / %zu 条 / 每片 %d 簇 / 取码方式 %s，加载 %.0f ms",
+                         shardedIndex_.shardCount(), shardedIndex_.total(), shardNprobe_,
+                         srcStr.empty() ? "uring" : srcStr.c_str(), ms);
+            } else {
+                LOG_WARN("SemanticIndexer: 分片打开失败，回退单库路径");
+            }
+        } else {
+            LOG_INFO("SemanticIndexer: 分片检索未启用（useShards=0，单库路径）");
+        }
+    }
+
+    // ---- IVF 的 nprobe 允许用配置覆盖（召回率与延迟的平衡点，编译期默认值只是兜底）----
+    {
+        auto it = _conf.getConfigMap().find("ivfNprobe");
+        if (it != _conf.getConfigMap().end() && !it->second.empty()) {
+            try {
+                int v = std::stoi(it->second);
+                if (v > 0) {
+                    ivfNprobe_ = v;
+                }
+            } catch (...) {
+                LOG_WARN("SemanticIndexer: ivfNprobe 配置值非法（%s），沿用默认 %d",
+                         it->second.c_str(), ivfNprobe_);
+            }
+        }
+    }
+
     // ---- 看看有没有之前训练好的 IVF 文件，有就直接加载 ----
     std::ifstream ivfFile(ivfIndexPath_, std::ios::binary);
     if (ivfFile.good()) {
@@ -678,7 +741,28 @@ json SemanticIndexer::find(const string& query, int topK) {
     auto tPhase1 = std::chrono::steady_clock::now();
     auto tDot    = tPhase1;
 
-    if (v2Ready_ && !nearestClusters.empty()) {
+    if (shardEnabled_ && shardedIndex_.total() > 0) {
+        // ================= 分片路径 =================
+        // 跨分片并行选簇 + 读码 + 打分，结果直接是 (score, globalId)。
+        // globalId 与 content.bin / meta.bin 的 id 一一对应（分片是按顺序切的）。
+        const int coarseK = (topK < 0) ? 4096 : topK * 2;
+        std::vector<std::pair<float, int> > hits;
+        shard::Stats st;
+        const auto tS0 = std::chrono::steady_clock::now();
+        if (!shardedIndex_.search(queryEmb.data(), shardNprobe_, coarseK, shardSrc_, hits, st)) {
+            LOG_ERROR("SemanticIndexer: 分片检索失败");
+            return ans;
+        }
+        tPhase1 = std::chrono::steady_clock::now();
+        scoredIds.reserve(hits.size());
+        for (size_t i = 0; i < hits.size(); ++i) {
+            scoredIds.push_back(std::make_pair(hits[i].first, hits[i].second));
+        }
+        tDot = std::chrono::steady_clock::now();
+        LOG_INFO("SemanticIndexer: 分片路径 —— %zu 片 / 候选 %zu 条 / 规划 %.2f ms / 读码 %.2f ms / 打分 %.2f ms / 读 %zu 字节",
+                 shardedIndex_.shardCount(), st.candidates, st.msPlan, st.msRead, st.msScore, st.bytesRead);
+        (void)tS0;
+    } else if (v2Ready_ && !nearestClusters.empty()) {
         // ================= v2 路径 =================
         // 3a) 候选：从 IVF 的内存倒排表取行号，完全不碰 SQLite
         std::vector<int> candidates;

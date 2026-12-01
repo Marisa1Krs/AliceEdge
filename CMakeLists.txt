@@ -1,9 +1,21 @@
 # 指定CMake的最低版本要求
 cmake_minimum_required(VERSION 3.10)
 # 必须放在 project() 之前或之后，指定默认构建类型为 Debug
-set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+# 【2026-12 修改】原来这里是 set(CMAKE_BUILD_TYPE Debug ... FORCE)
+#   FORCE 的意思是「无视命令行传入的值」，所以 -DCMAKE_BUILD_TYPE=Release 也没用，
+#   整个项目一直按 Debug（只有 -g，一个 -O 都没有）在跑。
+#   现在改成：默认 Release，但允许命令行覆盖（去掉 FORCE）。
+#   实测影响：SQ8 粗排扫 875 万次乘加，Debug 要 32 ms，Release+AVX2 后降到几毫秒。
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type: Debug / Release")
+endif()
 # 强制添加调试信息（即使不小心切换到 Release 也生效）
 set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g")
+
+# Release 下开启向量化：这台 CPU 支持 AVX2，但编译器默认不会用
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    add_compile_options(-O3 -march=native -funroll-loops -DNDEBUG)
+endif()
 set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g")
 # 项目名称
 project(ServerProject)

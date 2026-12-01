@@ -30,6 +30,7 @@
 #include "V2Index.h"
 #include "IoUringReader.h"
 #include "V2Content.h"
+#include "ShardedIndex.h"
 #include "DictProducer.h"
 #include "Configer.h"
 #include "sqlite3.h"
@@ -341,9 +342,19 @@ private:
     VectorFile vectorFile_;
     bool       v2Ready_ = false;    ///< v2 检索层是否就绪
     bool       useVectorFile_ = false;  ///< 精排是否读 vectors.bin（配置 useVectorFile）
+
+    // ---- 分片检索层（见 include/ShardedIndex.h）----
+    // 单库时码 389 MB 全常驻内存，查询零 IO，io_uring 是负优化。
+    // 但库涨到千万级后码 7.7 GB 装不下内存，必须按需从磁盘读；
+    // 那时跨分片的随机读要用 io_uring 并行才有解（实测快 4.2 倍）。
+    // 默认关闭 —— 当前 53 万条用常驻内存更快。
+    shard::ShardedIndex shardedIndex_;
+    bool                shardEnabled_ = false;
+    int                 shardNprobe_  = 10;
+    shard::CodeSource   shardSrc_     = shard::CodeSource::Uring;
     string ivfIndexPath_;           ///<  IVF 索引文件存哪
     bool ivfTrained_ = false;       ///< IVF 训练好了没（有文件就算训练好）
-    int ivfNprobe_ = 10;            ///< 搜索时看最近的几个堆（默认 5）
+    int ivfNprobe_ = 50;            ///< 搜索时看最近的几个堆（默认 5）
 
     // ---- LFU 缓存（提升 QPS） ----
     LfuCache searchCache_;          ///< 语义搜索结果缓存（find），用 LfuCache 默认容量 1000
