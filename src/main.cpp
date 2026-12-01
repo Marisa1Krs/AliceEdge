@@ -29,6 +29,10 @@ volatile bool g_serverReady = false;
 // 缓存的静态 HTML 页面内容（启动时从文件加载）
 string g_staticHtmlContent;
 
+// 静态图片目录（HTML 同级的 img/），启动时由 htmlPagePath 推导
+// 页面里写的是相对路径 <img src="img/marisa-mascot.png">，浏览器会请求 /img/marisa-mascot.png
+string g_staticImgDir;
+
 // 语义搜索默认返回条数，启动时从 config/serch.conf 的 searchTopK 读取
 //   N > 0  : 返回前 N 条（默认 200，检索结果要够多才方便客户端二次排序/分页）
 //   -1     : 返回全部候选（响应体会到 185~357 KB）
@@ -183,6 +187,105 @@ string buildHttpResponse(const string& body, const string& contentType, int stat
 }
 
 // ============================================================
+// 静态图片：GET /img/<文件名> → cli/html/img/<文件名>
+// ============================================================
+// 为什么把图从 HTML 里拆出来：
+//   三张图（favicon 210 KB + 立绘 634 KB + 头像 136 KB）base64 内嵌后 cli.html 有 1.3 MB，
+//   每次打开页面都要重传这 1 MB，改一行样式也跟着重传；拆成文件后 HTML 只有 25 KB，
+//   图片还能被浏览器缓存（Cache-Control），换图也不用动 HTML。
+//
+// 为什么只放行图片后缀 + 拒绝路径分隔符：
+//   这个接口的唯一职责是给页面供图。白名单之外的扩展名、带 / 或 .. 的文件名一律 404，
+//   免得它变成一个能读任意文件的下载器。
+
+// 取文件名的扩展名（小写），用于查 Content-Type
+static string extensionOf(const string& name)
+{
+    size_t dot = name.find_last_of('.');
+    if (dot == string::npos || dot + 1 >= name.size()) {
+        return "";
+    }
+    string ext = name.substr(dot + 1);
+    for (size_t i = 0; i < ext.size(); ++i) {
+        if (ext[i] >= 'A' && ext[i] <= 'Z') {
+            ext[i] = static_cast<char>(ext[i] - 'A' + 'a');
+        }
+    }
+    return ext;
+}
+
+// 扩展名 → Content-Type；不是图片就返回空串（调用方据此回 404）
+static string contentTypeOfImage(const string& name)
+{
+    string ext = extensionOf(name);
+    if (ext == "png")  return "image/png";
+    if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if (ext == "webp") return "image/webp";
+    if (ext == "svg")  return "image/svg+xml";
+    if (ext == "gif")  return "image/gif";
+    if (ext == "ico")  return "image/x-icon";
+    return "";
+}
+
+// 文件名是否「干净」：非空、不含目录分隔符、不以点开头、不含 ..
+static bool isPlainFileName(const string& name)
+{
+    if (name.empty() || name.size() > 128) {
+        return false;
+    }
+    if (name[0] == '.') {
+        return false;
+    }
+    if (name.find('/') != string::npos || name.find('\\') != string::npos) {
+        return false;
+    }
+    if (name.find("..") != string::npos) {
+        return false;
+    }
+    return true;
+}
+
+// 处理 /img/ 开头的请求
+static void serveStaticImage(const string& path, shared_ptr<TcpConnetion> con)
+{
+    string name = path.substr(5);           // 去掉前缀 "/img/"
+    size_t mark = name.find('?');            // 允许 img/logo.png?v=2 这类缓存戳
+    if (mark != string::npos) {
+        name = name.substr(0, mark);
+    }
+
+    string contentType = contentTypeOfImage(name);
+    if (g_staticImgDir.empty() || !isPlainFileName(name) || contentType.empty()) {
+        json errJson;
+        errJson["error"] = "图片不存在";
+        con->sendInLoop(buildHttpResponse(errJson, 404, "Not Found"));
+        return;
+    }
+
+    string fullPath = g_staticImgDir + "/" + name;
+    std::ifstream ifs(fullPath.c_str(), std::ios::binary);
+    if (!ifs) {
+        LOG_WARN("静态图片不存在: %s", fullPath.c_str());
+        json errJson;
+        errJson["error"] = "图片不存在";
+        con->sendInLoop(buildHttpResponse(errJson, 404, "Not Found"));
+        return;
+    }
+    string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+    // 缓存一天：图片是构建期就定死的资源，文件名不变内容就不变
+    string response = "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: " + contentType + "\r\n"
+                      "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                      "Cache-Control: public, max-age=86400\r\n"
+                      "Connection: keep-alive\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "\r\n" +
+                      body;
+    con->sendInLoop(response);
+}
+
+// ============================================================
 // HTTP 请求处理函数：使用语义搜索替代倒排索引
 // ============================================================
 void handleHttpRequest(const string& path, const string& query, int topK,
@@ -246,6 +349,13 @@ void onMessage(const shared_ptr<TcpConnetion> &con)
     // 先放配置里的默认条数，parseHttpGet 若在 URL 里看到 ?topk= 会覆盖它
     int topK = g_searchTopK;
     parseHttpGet(httpReq, path, query, topK);
+
+    // 静态图片 → cli/html/img/（页面里的 <img src="img/xxx.png"> 落到这里）
+    // 放在「索引是否就绪」判断之前：图片与语义索引无关，服务器初始化期间也该给图
+    if (path.rfind("/img/", 0) == 0) {
+        serveStaticImage(path, con);
+        return;
+    }
 
     // 根路径 → 返回静态 HTML 页面（即使索引未就绪也可访问前端界面）
     if (path == "/" || path.empty()) {
@@ -523,6 +633,10 @@ int main(int argc, char* argv[])
     } else {
         LOG_WARN("静态页面文件不存在: %s，根路径将返回 500 错误", htmlPath.c_str());
     }
+
+    // 图片目录 = HTML 所在目录下的 img/
+    g_staticImgDir = dirnameOf(htmlPath) + "/img";
+    LOG_INFO("静态图片目录: %s", g_staticImgDir.c_str());
 
     // ============================================================
     // 语义搜索的默认返回条数（可被 URL 参数 ?topk=N 覆盖）

@@ -164,7 +164,9 @@
 search-engine/
 ├── cli/                          # 客户端
 │   ├── client.cpp                # TCP 客户端实现
-│   ├── html/cli.html             # Web 客户端（前端页面）
+│   ├── html/
+│   │   ├── cli.html              # Web 客户端（前端页面，25 KB）
+│   │   └── img/                  # 页面用图（favicon / 立绘 / 头像，约 1 MB）
 │   └── CMakeLists.txt
 ├── config/
 │   └── serch.conf                # 主配置文件（所有可调参数）
@@ -560,6 +562,28 @@ Accept: application/json
 ```bash
 ./cli/client 192.168.159.129 8080
 ```
+
+服务端同时提供一个网页界面：浏览器打开 `http://<服务器IP>:8080/` 即可。
+
+**页面与图片是分开的**：`cli/html/cli.html` 只有 25 KB，favicon、魔理沙立绘、标题头像
+放在 `cli/html/img/` 下，页面里用相对路径引用（`src="img/marisa-mascot.png"`），
+由服务端的路由 `GET /img/<文件名>` 提供，带 `Cache-Control: max-age=86400`。
+早期这三个图是 base64 内嵌在 HTML 里的，导致单文件 1.3 MB、每次打开都要重传一遍。
+
+```text
+cli/html/
+├── cli.html            25 KB   页面本体（启动时读入内存）
+└── img/
+    ├── favicon.png      210 KB
+    ├── marisa-mascot.png 634 KB  右下角立绘
+    └── marisa-avatar.png 136 KB  标题旁头像
+```
+
+两点注意：
+
+- **改 `cli.html` 需要重启服务** —— 页面在启动时读进内存缓存（`g_staticHtmlContent`），
+  改完不重启看到的还是旧的。
+- **换图不用重启** —— `/img/` 每次请求现读磁盘，直接覆盖 `img/` 下的文件即可生效。
 
 ### 交互命令
 

@@ -71,12 +71,7 @@ void EventLoop::waitEpollFd(){
         else{
             char buf[100];
             if(recv(evtList.at(i).data.fd,buf,1,MSG_PEEK)<=0){
-                delEpollFd(evtList.at(i).data.fd);
-                close(evtList.at(i).data.fd);
-                auto it = connects.find(evtList.at(i).data.fd);
-                if(it != connects.end()){
-                    it->second->handleCloseConnetCallBack();
-                }
+                delTcpConnetion(evtList.at(i).data.fd);
                 continue;
             }
             handleMessage(evtList.at(i).data.fd);
@@ -166,6 +161,30 @@ void EventLoop::runInLoop(Functor&& cb){
     Pendings.push_back(cb);
     mx.unlock();
     wakeup();
+}
+
+// 关闭并回收一条连接
+//
+// 为什么这里不再显式 close(fd)：
+//   TcpConnetion 里持有一个 Socket 对象，Socket 的析构函数本身就会 close(fd)。
+//   旧写法是「先 close(fd)，再把对象从 connects 里删掉」——而 connects 只增不删，
+//   老对象会一直躺在表里。等下一次 accept 复用同一个 fd 号、执行 connects[fd] = 新对象
+//   的那一刻，老对象才被析构，于是它把「新连接」的 fd 关掉了。
+//   表现：每条子 EventLoop 只能服务一条连接，第 5 条连接开始直接被 RST
+//   （前端页面 1 个 HTML + 3 张图正好占满 4 条，之后任何搜索请求都失败）。
+//
+// 现在的顺序：先从 epoll 摘掉 → 关闭回调 → erase（erase 后若没有别的引用，
+//   Socket 析构时把 fd 关掉，且只关一次）。
+//   表里查不到时自己 close，避免 fd 泄漏。
+void EventLoop::delTcpConnetion(int fd){
+    delEpollFd(fd);
+    auto it = connects.find(fd);
+    if(it == connects.end()){
+        close(fd);
+        return;
+    }
+    it->second->handleCloseConnetCallBack();
+    connects.erase(it);
 }
 
 void EventLoop::addNewConnection(int fd){
