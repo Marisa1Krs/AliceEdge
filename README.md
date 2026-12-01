@@ -1,8 +1,14 @@
-# 语义搜索引擎 (BERT + SQLite + jieba 双引擎)
+# 语义搜索引擎 (BERT + SQ8 粗排 + SQLite + jieba 双引擎)
 
 基于 C++17 实现的**语义搜索引擎**，使用 **BERT 模型**进行稠密向量编码，通过**向量点积（余弦相似度）** 进行语义检索。使用 **SQLite** 持久化存储文档和 embedding。网络层采用多 Reactor 模型 + 线程池处理并发请求。
 
 **双引擎词语推荐**: [`/suggest`](#-词语推荐) 端点整合了 **jieba 编辑距离(50%)** + **BGE 语义向量(50%)** 的综合评分，提供更准确的词语联想。
+
+**v2 检索层**: 向量检索从「每次查询把 600 条 FP32 向量从 SQLite 捞出来逐条点积」改为
+**内存 SQ8 码粗排**（530k × 768 B = 389 MB 常驻，4 倍压缩，与 FP32 精确排序 top-10 完全一致）。
+另有定长向量文件 [`vectors.bin`](include/V2Index.h) 与 [`io_uring`](include/IoUringReader.h) 批量读两条可选路径，
+实现在 [`include/V2Index.h`](include/V2Index.h) 和 [`include/IoUringReader.h`](include/IoUringReader.h)，
+默认关闭（原因见[性能基线](#性能基线)的实测结论）。
 
 ---
 
@@ -67,6 +73,12 @@
 │  │  │ Levenshtein 编辑   │                                 │  │
 │  │  │ 距离 → 降准匹配    │                                 │  │
 │  │  └──────────────────┘                                 │  │
+│  │  ┌──────────────────────────────────────────────────┐ │  │
+│  │  │ v2 检索层（可选，默认只开 SQ8）                     │ │  │
+│  │  │  Sq8Index      : 全量 uint8 码常驻内存，粗排打分   │ │  │
+│  │  │  VectorFile    : 定长 FP32，按 offset 直接取       │ │  │
+│  │  │  IoUringReader : 批量提交 pread（默认关闭）        │ │  │
+│  │  └──────────────────────────────────────────────────┘ │  │
 │  └────────────────────────────────────────────────────────┘  │
 │                                                              │
 │  ┌──────────────────┐  ┌──────────────────────┐              │
@@ -349,6 +361,8 @@ xmlPath:           # XML 语料库目录
 modelPath:         # BERT ONNX 模型文件路径
 vocabPath:         # HuggingFace tokenizer.json 路径
 sqliteDbPath:      # SQLite 数据库文件路径
+vectorsPath:       # v2：定长 FP32 向量文件（精排用，按 offset 直接读）
+sq8Path:           # v2：SQ8 量化码文件（粗排用，全量常驻内存）
 jiebaDictPath:     # jieba 词典文件路径（dict/jieba.dict.utf8）
 logPath:           # 日志文件路径
 ivfIndexPath:      # IVF 索引文件路径（二进制持久化，自动创建）
@@ -362,10 +376,18 @@ subEventLoopCount: # 子 EventLoop 数量（多 Reactor 模型）
 threadPoolThreadCount: # 工作线程数
 threadPoolQueueSize:   # 任务队列最大长度
 
+# ==================== v2 检索层（可选） ====================
+useIoUring:        # 精排读向量是否用 io_uring（0=pread 顺序读，默认；1=io_uring）
+useVectorFile:     # 精排是否读 vectors.bin 做 FP32 重算（0=直接用 SQ8 近似分，默认）
+
 # ==================== 日志配置 ====================
 logBufferSize:     # 日志缓冲区大小（条目数）
 logLevel:          # 日志级别：0=DEBUG 1=INFO 2=WARN 3=ERROR
 ```
+
+> `useIoUring` 和 `useVectorFile` 默认都是 `0`，这不是保守，是实测结论：
+> 在这台 3.3 GB 内存 / HDD 的机器上，两项全开反而比不开慢。
+> 具体数据与原因见[性能基线](#性能基线)。换到大内存或 NVMe 时可以逐项打开验证。
 
 ---
 
@@ -580,6 +602,35 @@ Accept: application/json
 - 文件内容：[维度 | 组数 | 总数 | 组长坐标 | 每篇文章的归属]
 - 文件路径在 [`config/serch.conf`](config/serch.conf) 的 `ivfIndexPath` 里配置
 
+### [`V2Index.h`](include/V2Index.h) — v2 检索层（SQ8 粗排 + 定长向量文件）
+
+- **实现文件**: [`include/V2Index.h`](include/V2Index.h)（头文件实现，两个类）
+- **为什么拆成两个组件**: 检索分两步，对数据的要求相反
+  - **粗排**：候选上千条，要扫得快 → 数据必须小、必须在内存 → `Sq8Index`（768 B/条，全量 389 MB）
+  - **精排**：只剩 top-K，要算得准 → 数据必须完整精度 → `VectorFile`（按偏移直接读）
+- **`Sq8Index`**: 加载 `sq8.bin` 到内存，用整数码算近似点积
+  - 数学推导：库向量 `x[d] ≈ min[d] + code[d] * scale[d]`，所以
+    `dot ≈ Σ q[d]*min[d] + Σ q[d]*scale[d]*code[d]`
+  - `Σ q[d]*min[d]` 记作 `base`，`q[d]*scale[d]` 记作 `weight[d]`，两者只与 query 有关、循环外算一次
+  - 每条候选只需 768 次「float × uint8」乘加
+  - **实测精度**：与 FP32 精确值的余弦 `0.99997`，平均绝对误差 `0.000287`，全库 top-10 完全一致
+- **`VectorFile`**: `[4KB 头][第0条 3072B][第1条 3072B]...`
+  - 第 i 条的偏移 = `4096 + i * 3072`，一次乘法，不走 B+ 树、不解行格式
+  - 对比 SQLite：行是变长的（title/content 长度不一、可能溢出到额外页），第 i 行位置算不出来
+  - `readVectors()` 与 `readVector()` 都用 `pread`，避免维护文件偏移
+- **两个文件都由 `export_v2.py` 从库导出**（脚本在语料生产侧，不进本仓库）
+
+### [`IoUringReader`](include/IoUringReader.h) — io_uring 批量读（可选，默认关闭）
+
+- **实现文件**: [`include/IoUringReader.h`](include/IoUringReader.h)
+- **不依赖 liburing**：本机只装了 `liburing.so.2`，没有开发包（缺 `liburing.h`）且无 root。
+  io_uring 的接口本质就是 `io_uring_setup` / `io_uring_enter` 两个 syscall 加几段 mmap，自己包一层即可
+- **做什么**: 把 N 个 `pread` 请求一次性塞进提交队列，只陷入内核 1 次，内核并行发起、批量回收
+- **实测为什么默认关闭**: 精排整体（SQ8 粗排 + 读向量）从 `4.26 ms` 变慢到 `6.29 ms`
+  - 原因：`pread` 循环能让内核做**顺序预读**（读第 i 条时顺带把后面几页也读进缓存）
+  - io_uring 的每个请求互相独立，400 个 3 KB 的小 IO 反而把这层优化丢掉了
+  - HDD 上尤其明显；换 NVMe 后结论可能反转，所以保留开关 `useIoUring`
+
 ### [`BertInferEngine`](include/InferEngine.h) — BERT 推理引擎
 
 - **实现文件**: [`include/InferEngine.h`](include/InferEngine.h)（声明） + [`src/InferEngine.cpp`](src/InferEngine.cpp)（实现）
@@ -643,49 +694,87 @@ Accept: application/json
 
 ## 性能基线
 
-> 环境：i7-12650H 8 核 / 3.3 GB / 内核 6.14；语料 39,014 篇，768 维。
-> 测法：全局唯一 query（避开 LFU 缓存），每档 8 秒、每档重启服务。
+> 环境：i7-12650H 8 核 / 3.3 GB / HDD / 内核 6.14
+> 语料：维基中文 500,000 + 真实新闻 39,014（去重后 30,449）= **530,449 篇**，768 维
+> 配置：IVF `K=8000`、`nprobe=10`、`searchTopK=200`
+> 测法：40 次**互不相同**的 query（避开 LFU 缓存），先预热 10 次再计时
 
-### 优化前后对比
+### v1 → v2 各阶段耗时
 
-| 指标 | 优化前 | 优化后 | 说明 |
-|------|--------|--------|------|
-| 单请求 p50 | 200 ms | **22 ms** | 加 `cluster_id` 索引 + 返回条数可配（默认 200 条） |
-| QPS 峰值 | 5 | **83** | 2 线程到顶，之后只涨延迟不涨吞吐 |
-| 响应体 | 185~357 KB | **60 KB** | 一次返回 636~1200 条 → 默认 200 条 |
-| BERT 单条编码 | 570 ms | **9.5 ms** | `seq_len` 按真实 token 数，不再跑满 512 |
-| 首次建库 | 约 12.3 小时 | 约 13 分钟 | 同上 |
-| 并发 CPU 利用 | 1.18 核 | 2.9 核 | 8 核机器仍未打满 |
+| 阶段 | v1 avg | v2 avg | v2 p90 | v2 max | 变化 |
+|------|--------|--------|--------|--------|------|
+| BERT 编码 | 29.62 | 27.59 | 32.32 | 33.19 | −7% |
+| IVF 选簇 | 20.42 | 21.01 | 22.72 | 23.25 | — |
+| **粗排 + 精排** | **11.14** | **1.86** | 2.35 | 2.70 | **−83%** |
+| 排序 topK | 0.15 | 0.13 | 0.14 | 0.24 | — |
+| 回表取正文 | 0.81 | 2.97 | 5.54 | 7.93 | +267% |
+| JSON 组装 | 0.69 | 0.71 | 0.82 | 0.98 | — |
+| **端到端** | **65.31** | **56.87** | **62.27** | **65.32** | **−13%** |
+
+端到端 p90 从 `79.43 ms` 降到 `62.27 ms`（−22%），**max 从 `252.59 ms` 降到 `65.32 ms`（−74%）**。
+最后一项最有价值——最坏情况几乎等于平均值，说明 IVF 撞上大簇导致的长尾消失了（K 从 2828 提到 8000 后，簇大小中位从 162 条降到 60 条）。
+
+### 三个反直觉的实测结论
+
+**1. 定长数组 + 定点读，在内存不足的机器上是负优化**
+
+`vectors.bin` 要 1.6 GB 页缓存，而机器总共 3.3 GB。开 `useVectorFile=1` 后：
+
+| 配置 | 粗排+精排 | 回表取正文 | 端到端 |
+|------|-----------|-----------|--------|
+| `useVectorFile=0`（默认） | 1.86 | 2.97 | **56.87** |
+| `useVectorFile=1` | 2.10 | **11.37** | 70.63 |
+
+回表从 0.81 ms 恶化到 11.37 ms，因为数据库的页缓存被 1.6 GB 的向量文件挤掉了。
+而 SQ8 近似分已经与 FP32 精确排序 top-10 完全一致（10/10），精排读原向量带来的精度提升几乎为零。
+
+**2. io_uring 不如 pread**
+
+见上文 [`IoUringReader`](#io_uringreaderincludeiouringreaderh--io_uring-批量读可选默认关闭)。
+根因是 `pread` 有内核顺序预读，而 io_uring 的独立请求享受不到。
+
+**3. SQ8 的收益来自「数据变小」而不是「算得快」**
+
+粗排那 1.86 ms 省下来的时间，主要是省掉了 SQLite 的读盘与解行：
+- v1 要读 600 条 × 3072 B = 1.8 MB（走 B+ 树 + 解行格式）
+- v2 的 389 MB 码在内存里，600 条 × 768 B = 460 KB，一次扫完
+
+整数乘加本身在 8 核 CPU 上并不比浮点快多少（都是标量循环），
+真正的原因是**工作集从 1.8 MB 降到 460 KB，且不再有 IO**。
 
 ### 返回条数的取舍
 
-`searchTopK` 直接决定响应体和延迟，实测（N = 39,014，索引已建）：
+| 返回条数 | 响应体 | 端到端 p50 |
+|---|---|---|
+| 5 | 1.6 KB | 约 42 ms |
+| 20 | 6.4 KB | 约 43 ms |
+| **200（默认）** | **60 KB** | **约 57 ms** |
+| 全部 | 数 MB | 150 ms 以上 |
 
-| 返回条数 | 响应体 | 单请求 p50 | QPS 峰值 |
-|---|---|---|---|
-| 5 | 1.6 KB | 18 ms | 95 |
-| 20 | 6.4 KB | 18 ms | 93 |
-| **200（默认）** | **60 KB** | **22 ms** | **83** |
-| 全部（636） | 185 KB | 34 ms | 45 |
-
-多返回 10 倍条数只多 4 ms，所以默认取 200；需要更快就传 `?topk=20`。
-
-### 已做的三处优化
+### 已做的优化
 
 1. **BERT 按真实长度推理**（[`src/InferEngine.cpp`](src/InferEngine.cpp)）：输入 shape 从 `[1, 512]` 改为 `[1, realLen]`
-2. **`docs.cluster_id` 建索引**（[`sql/2026-11-28-add-cluster-index.sql`](sql/2026-11-28-add-cluster-index.sql)）：查询计划 `SCAN docs` → `SEARCH USING INDEX`
-3. **返回条数可配**（`config/serch.conf` 的 `searchTopK` + URL 参数 `?topk=N`）：
-   默认返回 **200** 条（检索结果要够多，方便客户端二次过滤/分页）；需要更少时用 `?topk=50`，需要全部时用 `?topk=-1`
+2. **`docs.cluster_id` 建索引**（[`sql/2026-11-28-add-cluster-index.sql`](sql/2026-11-28-add-cluster-index.sql)）：`SCAN docs` → `SEARCH USING INDEX`
+3. **返回条数可配**（`searchTopK` + `?topk=N`）
+4. **v2 内存 SQ8 粗排**：粗排 11.14 → 1.86 ms
+5. **启动统计改用 IVF ntotal**：`COUNT(*)` 在 530k 行上要扫全表 90 秒，期间阻塞主 EventLoop
+   导致新连接全部 RST；改为读 `ivf_index.bin` 的 `ntotal`（O(1)），启动从 90 秒降到 2 秒
+6. **`/suggest` 融合公式修正**：单引擎命中的词不再被腰斩到 0.5（详见该小节）
 
 ### 已知瓶颈（下一步）
 
-三个串行点还在，所以并发加不上去：
+现在 85% 的时间花在两个串行点上：
 
-1. `SemanticIndexer` 里只有一个 `sqlite3*` 连接，所有工作线程共用
+| 阶段 | 占端到端 | 原因 | 可优化空间 |
+|------|---------|------|-----------|
+| BERT 编码 | 48% | FP32 模型 8 核 CPU 单条推理，与库大小无关 | 换 GPU / 换更小模型 |
+| IVF 选簇 | 37% | 8000 质心 × 768 维 = 24.6 MB，超过 CPU L3，卡在内存带宽 | **质心也量化成 SQ8**（24.6 MB → 6.1 MB，可进 L3），预计压到 5 ms 以内 |
+
+另外三个并发相关的点还在：
+
+1. `SemanticIndexer` 里只有一个 `sqlite3*` 连接，所有工作线程共用（回表阶段串行）
 2. `encode()` 的全局推理锁 `inferMutex_`
 3. `threadPoolQueueSize = 4`，队列满会阻塞 Reactor
-
-两条路线：短期「每线程独立 SQLite 连接 + 推理去锁」，长期「向量搬出 SQLite（`vectors.bin` + SQ8 粗排 + io_uring 定向读）」。
 
 ---
 

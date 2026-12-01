@@ -24,7 +24,10 @@
  *   4) 如果确实需要本地修改，请在此登记，避免下次升级时被覆盖：
  *          日期        改动点                          原因
  *          ----------  ------------------------------  --------------------------
- *          （暂无）
+ *          2026-11-30  tokenize_full 开头补 ASCII 小写化 上游漏了 BertNormalizer 的
+ *                                                      do_lower_case（tokenizer_config
+ *                                                      里为 true），导致英文大写单词
+ *                                                      全部变 [UNK]
  *
  * 该库实现了完整的 BERT WordPiece 分词流程，包括：
  * - 中文汉字自动加空格（pad_chinese_chars）
@@ -594,8 +597,28 @@ public:
     std::vector<size_t> tokenize_full(const std::string& input_text,
                                       bool split_specials = false)
     {
+        // Step 0: 小写化（对应 tokenizer_config.json 里的 "do_lower_case": true）
+        //
+        // 【为什么要加这一步】
+        //   上游实现漏掉了 BertNormalizer 的 lowercase，于是词表里只有小写形式的
+        //   英文单词查不到：'Hello' / 'World' 全部落到 [UNK]（实测确认）。
+        //   中文不受影响（汉字没有大小写），但英文句子几乎都以大写字母开头，
+        //   不加这一步等于把英文语义全部丢掉。
+        //
+        // 【为什么只处理 ASCII】
+        //   本项目语料是中文、日文、英文。日文假名没有大小写概念，中文也没有，
+        //   英文只需要处理 A-Z。用 ICU 的 u_strToLower 会引入额外的 locale 依赖，
+        //   收益却接近 0。
+        std::string lowered_text = input_text;
+        for (size_t i = 0; i < lowered_text.size(); ++i) {
+            char& ch = lowered_text[i];
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+
         // Step 1: 对中文字符添加空格
-        std::string padded_text = pad_chinese_chars(input_text);
+        std::string padded_text = pad_chinese_chars(lowered_text);
 
         // Step 2: 空白切分
         std::vector<std::string> tokens = split(padded_text);

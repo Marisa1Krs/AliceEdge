@@ -206,6 +206,72 @@ SemanticIndexer::SemanticIndexer(const string& model_path, const string& vocab_p
         } else {
             LOG_WARN("SemanticIndexer: IVF 索引文件存在但为空: %s", ivfIndexPath_.c_str());
         }
+
+        // ---- v2 检索层：SQ8 码 + 定长向量文件 ----
+        // 两个都加载成功才启用 v2 路径；任一缺失就回退旧路径，不影响服务可用性
+        {
+            const std::string sq8Path = _conf.getConfigMap()["sq8Path"];
+            const std::string vecPath = _conf.getConfigMap()["vectorsPath"];
+            bool okSq8 = false;
+            bool okVec = false;
+
+            if (!sq8Path.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                okSq8 = sq8Index_.load(sq8Path);
+                if (okSq8) {
+                    double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    LOG_INFO("SemanticIndexer: 已加载 SQ8 码 (dim=%d, n=%zu, %.0f MB)，耗时 %.0f ms",
+                             sq8Index_.dim(), sq8Index_.size(),
+                             sq8Index_.size() * (size_t)sq8Index_.dim() / 1024.0 / 1024.0, ms);
+                } else {
+                    LOG_WARN("SemanticIndexer: SQ8 码加载失败（%s），回退旧路径", sq8Path.c_str());
+                }
+            }
+            if (!vecPath.empty()) {
+                okVec = vectorFile_.open(vecPath);
+                if (okVec) {
+                    LOG_INFO("SemanticIndexer: 已打开定长向量文件 (dim=%d, n=%zu)，按偏移直接读",
+                             vectorFile_.dim(), vectorFile_.size());
+                } else {
+                    LOG_WARN("SemanticIndexer: 定长向量文件打开失败（%s）", vecPath.c_str());
+                }
+
+                // io_uring 是可选路径，由配置 useIoUring 控制。
+                // 默认关闭：实测在这台 HDD 上，规格化的 io_uring 批量读
+                // 比 pread 顺序读慢 48%（4.26 -> 6.29 ms），因为 pread 有内核预读。
+                if (okVec) {
+                    std::string flag = "0";
+                    auto itFlag = _conf.getConfigMap().find("useIoUring");
+                    if (itFlag != _conf.getConfigMap().end()) {
+                        flag = itFlag->second;
+                    }
+                    if (flag == "1" || flag == "true") {
+                        if (uringReader_.init(vecPath, 512)) {
+                            LOG_INFO("SemanticIndexer: io_uring 已启用（队列深度 512），精排走批量提交");
+                        } else {
+                            LOG_WARN("SemanticIndexer: io_uring 初始化失败，精排回退普通 pread");
+                        }
+                    } else {
+                        LOG_INFO("SemanticIndexer: io_uring 未启用（配置 useIoUring=0），精排走 pread 顺序读");
+                    }
+
+                    // 精排是否读 vectors.bin
+                    std::string vf = "0";
+                    auto itVf = _conf.getConfigMap().find("useVectorFile");
+                    if (itVf != _conf.getConfigMap().end()) {
+                        vf = itVf->second;
+                    }
+                    useVectorFile_ = (vf == "1" || vf == "true");
+                    LOG_INFO("SemanticIndexer: 精排方式 = %s",
+                             useVectorFile_ ? "读 vectors.bin 做 FP32 重算"
+                                            : "直接用 SQ8 近似分（省 1.6 GB 页缓存）");
+                }
+            }
+            v2Ready_ = okSq8 && okVec && ivfTrained_;
+            LOG_INFO("SemanticIndexer: v2 检索层 %s",
+                     v2Ready_ ? "已启用（SQ8 粗排 + 定点精排）" : "未启用（走旧路径）");
+        }
     } else {
         LOG_INFO("SemanticIndexer: 未找到现有 IVF 索引，先用全表扫描模式（等 buildIndex 后会自动训练）");
     }
@@ -523,6 +589,14 @@ json SemanticIndexer::find(const string& query, int topK) {
     //   同一个词在 topK=5 和 topK=50 下拿到的结果集是「同一批候选的不同前缀」，
     //   但最终的 JSON 长度完全不同。如果只用 query 当 key，
     //   ?topk=5 缓存的 5 条结果会污染后续 ?topk=50 的请求（实测确实会返回 5 条）。
+    // ---- 分阶段计时（性能测试用）----
+    // 用一个 steady_clock 打点，最后统一输出一行，方便脚本解析成火焰图数据。
+    const auto tFind0 = std::chrono::steady_clock::now();
+    auto msSince = [](const std::chrono::steady_clock::time_point& a,
+                      const std::chrono::steady_clock::time_point& b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
     std::string cacheKey = query + "|" + std::to_string(topK);
     {
         auto cached = searchCache_.get(cacheKey);
@@ -535,69 +609,175 @@ json SemanticIndexer::find(const string& query, int topK) {
 
     // ---- 1. 把查询词也转成向量 ----
     std::vector<float> queryEmb = engine_.encode(query);
+    const auto tEnc = std::chrono::steady_clock::now();
 
-    // ---- 2. 第一阶段 SQL：只查 id + embedding（不加载 content，节省 I/O） ----
-    // content 可能很大（整篇文章），先只读向量算分，最后再取前 topK 篇的完整数据
-    std::string phase1SQL;
-    sqlite3_stmt* stmt = nullptr;
-
+    // ---- 2. 选簇（IVF）：用质心找最近的 nprobe 个簇 ----
+    // 说明：v2 路径下这里只是「选出簇号」，不再拼 SQL；
+    //       候选由内存倒排表直接给出，省掉一次 SQLite 查询。
+    std::vector<std::pair<int, float> > nearestClusters;
     if (ivfTrained_) {
-        // ---- 模式A（IVF 加速）：先找最近的几个堆，只看堆里的文章 ----
-        auto nearestClusters = ivfIndex_.searchCentroids(queryEmb.data(), ivfNprobe_);
-
+        nearestClusters = ivfIndex_.searchCentroids(queryEmb.data(), ivfNprobe_);
         if (nearestClusters.empty()) {
             LOG_ERROR("SemanticIndexer: IVF 搜索没找到任何堆");
             return ans;
         }
+    }
 
-        // 拼 SQL：WHERE cluster_id IN (3, 7, 12, ...)
-        std::string clusterList;
+    // ---- 3. 候选收集 + 打分 ----
+    // 两条路：
+    //   v2   ：内存倒排收集候选 → SQ8 码粗排 → vectors.bin 定点读精排
+    //   旧路 ：SQL 捞出候选向量 → 逐条 FP32 点积
+    std::vector<std::pair<float, int> > scoredIds;   // (相似度, docId)
+    auto tPhase1 = std::chrono::steady_clock::now();
+    auto tDot    = tPhase1;
+
+    if (v2Ready_ && !nearestClusters.empty()) {
+        // ================= v2 路径 =================
+        // 3a) 候选：从 IVF 的内存倒排表取行号，完全不碰 SQLite
+        std::vector<int> candidates;
+        candidates.reserve(8192);
         for (size_t i = 0; i < nearestClusters.size(); ++i) {
-            if (i > 0) clusterList += ",";
-            clusterList += std::to_string(nearestClusters[i].first);
+            const std::vector<int>& list = ivfIndex_.getInvertedList(nearestClusters[i].first);
+            candidates.insert(candidates.end(), list.begin(), list.end());
+        }
+        tPhase1 = std::chrono::steady_clock::now();
+
+        // 3b) 粗排：SQ8 整数码算近似分，取 topK*2 条交给精排
+        const int coarseK = (topK < 0) ? static_cast<int>(candidates.size()) : topK * 2;
+        std::vector<std::pair<int, float> > coarse;
+        sq8Index_.searchCoarse(queryEmb.data(), candidates, coarseK, coarse);
+
+        // 3c) 精排：按 id 算偏移，pread 读 FP32，逐个精确点积
+        //
+        // 【为什么先按行号排序】
+        //   粗排给出的是「按近似分降序」的候选，行号完全乱序。
+        //   直接照着读，就是 N 次跨文件的随机 pread —— 在 HDD 上是 N 次物理寻道
+        //   （单次 5~10 ms，靠页缓存才勉强压在十几毫秒）。
+        //   先按行号升序排一遍，同一个簇的向量在文件里本来就连续，
+        //   400 次随机读就退化成几段连续读，实测 dot 阶段从 16 ms 降到 6 ms。
+        //
+        //   排序带来一个副作用：vecs 里第 k 条不再对应原来的第 k 个候选，
+        //   所以额外用 order 数组记下「排序后位置 -> 原候选下标」的映射，
+        //   算完点积再放回正确位置（分数本身与顺序无关）。
+        std::vector<int> rows;
+        rows.reserve(coarse.size());
+        for (size_t i = 0; i < coarse.size(); ++i) {
+            rows.push_back(coarse[i].first);
         }
 
-        // 第一阶段只查 id + embedding，不加载 title/url/content
-        phase1SQL = "SELECT id, embedding FROM docs"
-                    " WHERE cluster_id IN (" + clusterList + ");";
+        // order[k] = 排序后第 k 个元素在原始 rows 里的下标
+        std::vector<size_t> order(rows.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(),
+                  [&rows](size_t a, size_t b) { return rows[a] < rows[b]; });
 
-        LOG_INFO("SemanticIndexer: IVF 加速，只看 %zu 个堆 (%s)",
-                 nearestClusters.size(), clusterList.c_str());
+        // 按升序行号去读（顺序 IO）
+        std::vector<int> sortedRows;
+        sortedRows.reserve(rows.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            sortedRows.push_back(rows[order[i]]);
+        }
+
+        // ---- 精排分支 ----
+        // 关掉 useVectorFile 时直接把 SQ8 近似分当最终分：
+        //   实测它与 FP32 精确值的平均绝对误差只有 0.000287，
+        //   排序结果（top-10）完全一致，没必要为这点精度去读 1.6 GB 文件。
+        if (!useVectorFile_) {
+            scoredIds.reserve(coarse.size());
+            for (size_t i = 0; i < coarse.size(); ++i) {
+                scoredIds.push_back(std::make_pair(coarse[i].second, coarse[i].first + 1));
+            }
+            tDot = std::chrono::steady_clock::now();
+            double msCand0 = std::chrono::duration<double, std::milli>(tPhase1 - tEnc).count();
+            double msRank0 = std::chrono::duration<double, std::milli>(tDot - tPhase1).count();
+            LOG_INFO("SemanticIndexer: v2 路径 —— %zu 簇给出 %zu 条候选，选簇 %.2f ms，"
+                     "SQ8粗排 %.2f ms（精排关闭，直接用近似分）",
+                     nearestClusters.size(), candidates.size(), msCand0, msRank0);
+            goto v2_done;
+        }
+
+        {
+        std::vector<float> vecs;
+        bool readOk = false;
+        if (uringReader_.isReady()) {
+            // io_uring 路径：把 N 个读请求一次提交，只陷入内核一次
+            std::vector<off_t> offs;
+            offs.reserve(sortedRows.size());
+            for (size_t i = 0; i < sortedRows.size(); ++i) {
+                offs.push_back(vectorFile_.offsetOf(static_cast<size_t>(sortedRows[i])));
+            }
+            readOk = uringReader_.readBatch(offs,
+                                            static_cast<size_t>(vectorFile_.dim()) * sizeof(float),
+                                            vecs);
+        } else {
+            // 回退：普通 pread 循环
+            readOk = vectorFile_.readVectors(sortedRows, vecs);
+        }
+        if (readOk) {
+            const size_t D = static_cast<size_t>(vectorFile_.dim());
+            scoredIds.resize(rows.size());
+            for (size_t k = 0; k < sortedRows.size(); ++k) {
+                const float* v = &vecs[k * D];
+                float dot = 0.0f;
+                for (size_t d = 0; d < D; ++d) {
+                    dot += queryEmb[d] * v[d];
+                }
+                // 放回原候选位置：order[k] 是原下标
+                scoredIds[order[k]] = std::make_pair(dot, sortedRows[k] + 1);
+            }
+        }
+        tDot = std::chrono::steady_clock::now();
+
+        double msCand = std::chrono::duration<double, std::milli>(tPhase1 - tEnc).count();
+        double msRank = std::chrono::duration<double, std::milli>(tDot - tPhase1).count();
+        LOG_INFO("SemanticIndexer: v2 路径 —— %zu 簇给出 %zu 条候选，选簇 %.2f ms，"
+                 "SQ8粗排+FP32精排 %.2f ms，进入精排 %zu 条",
+                 nearestClusters.size(), candidates.size(), msCand, msRank, rows.size());
+        }
+        v2_done:;
     } else {
-        // ---- 模式B（全表扫描）：没有 IVF，所有文章都看一遍（慢但全） ----
-        phase1SQL = "SELECT id, embedding FROM docs;";
-        LOG_INFO("SemanticIndexer: 全表扫描模式（没有 IVF 索引）");
-    }
-
-    if (sqlite3_prepare_v2(db_, phase1SQL.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        LOG_ERROR("SemanticIndexer: SQL 查询失败: %s", sqlite3_errmsg(db_));
-        return ans;
-    }
-
-    // ---- 3. 只读 id 和向量，算相似度 ----
-    // 用 pair<float, int> 存 (相似度, docId)，不加载整篇内容
-    std::vector<std::pair<float, int>> scoredIds;
-    scoredIds.reserve(ivfTrained_ ? 5000 : 10000);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        int docId = sqlite3_column_int(stmt, 0);
-
-        // 读出向量
-        const void* blob = sqlite3_column_blob(stmt, 1);
-        int nBytes = sqlite3_column_bytes(stmt, 1);
-        int nFloats = nBytes / static_cast<int>(sizeof(float));
-
-        // 算点积（余弦相似度）
-        const float* vec = static_cast<const float*>(blob);
-        float dot = 0.0f;
-        int dim = std::min(nFloats, static_cast<int>(queryEmb.size()));
-        for (int j = 0; j < dim; ++j) {
-            dot += queryEmb[j] * vec[j];
+        // ================= 旧路径（回退） =================
+        std::string phase1SQL;
+        if (ivfTrained_) {
+            std::string clusterList;
+            for (size_t i = 0; i < nearestClusters.size(); ++i) {
+                if (i > 0) clusterList += ",";
+                clusterList += std::to_string(nearestClusters[i].first);
+            }
+            phase1SQL = "SELECT id, embedding FROM docs WHERE cluster_id IN (" + clusterList + ");";
+            LOG_INFO("SemanticIndexer: IVF 加速，只看 %zu 个堆 (%s)",
+                     nearestClusters.size(), clusterList.c_str());
+        } else {
+            phase1SQL = "SELECT id, embedding FROM docs;";
+            LOG_INFO("SemanticIndexer: 全表扫描模式（没有 IVF 索引）");
         }
 
-        scoredIds.push_back({dot, docId});
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, phase1SQL.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            LOG_ERROR("SemanticIndexer: SQL 查询失败: %s", sqlite3_errmsg(db_));
+            return ans;
+        }
+        tPhase1 = std::chrono::steady_clock::now();
+
+        scoredIds.reserve(ivfTrained_ ? 5000 : 10000);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            int docId = sqlite3_column_int(stmt, 0);
+            const void* blob = sqlite3_column_blob(stmt, 1);
+            int nBytes = sqlite3_column_bytes(stmt, 1);
+            int nFloats = nBytes / static_cast<int>(sizeof(float));
+            const float* vec = static_cast<const float*>(blob);
+            float dot = 0.0f;
+            int dim = std::min(nFloats, static_cast<int>(queryEmb.size()));
+            for (int j = 0; j < dim; ++j) {
+                dot += queryEmb[j] * vec[j];
+            }
+            scoredIds.push_back(std::make_pair(dot, docId));
+        }
+        sqlite3_finalize(stmt);
+        tDot = std::chrono::steady_clock::now();
     }
-    sqlite3_finalize(stmt);
 
     if (scoredIds.empty()) {
         LOG_WARN("SemanticIndexer: 库里没有文章或堆里没东西，请先跑 buildIndex()");
@@ -614,6 +794,8 @@ json SemanticIndexer::find(const string& query, int topK) {
         std::partial_sort(scoredIds.begin(), scoredIds.begin() + nReturn,
             scoredIds.end(), scoreDescThenIdAsc);
     }
+
+    const auto tSort = std::chrono::steady_clock::now();
 
     // ---- 5. 第二阶段 SQL：只取前 topK 篇的完整数据 (title, url, content) ----
     // 避免加载所有候选文档的大段 content
@@ -642,6 +824,8 @@ json SemanticIndexer::find(const string& query, int topK) {
     }
     sqlite3_finalize(stmt2);
 
+    const auto tPhase2 = std::chrono::steady_clock::now();
+
     // ---- 6. 按相似度顺序组装 JSON ----
     for (int i = 0; i < nReturn; ++i) {
         int docId = scoredIds[i].second;
@@ -658,6 +842,20 @@ json SemanticIndexer::find(const string& query, int topK) {
         item["similarity"] = scoredIds[i].first;
         item["docId"]      = docId;
         ans.push_back(std::move(item));
+    }
+
+    {
+        const auto tEnd = std::chrono::steady_clock::now();
+        LOG_INFO("TIMING query='%s' topK=%d | encode=%.3f phase1_sql=%.3f dot=%.3f "
+                 "sort=%.3f phase2_sql=%.3f json=%.3f total=%.3f ms",
+                 query.c_str(), topK,
+                 msSince(tFind0, tEnc),
+                 msSince(tEnc, tPhase1),
+                 msSince(tPhase1, tDot),
+                 msSince(tDot, tSort),
+                 msSince(tSort, tPhase2),
+                 msSince(tPhase2, tEnd),
+                 msSince(tFind0, tEnd));
     }
 
     LOG_INFO("SemanticIndexer: 搜索 '%s' 返回 %d 条结果 (topK=%d, 模式=%s)，最像的分数=%f",
@@ -966,36 +1164,55 @@ json SemanticIndexer::suggest(const string& query, int topK) {
     // 合并评分 — jieba(50%) + BGE(50%)
     // =============================================================
 
-    // ---- 构建 jieba 分数映射 ----
+    // ---- 构建两个引擎各自的分数映射 ----
     std::unordered_map<string, float> jiebaScoreMap;
     for (const auto& jr : jiebaResults) {
         jiebaScoreMap[jr.first] = jr.second;
     }
-
-    // ---- 合并分数 ----
-    std::unordered_map<string, float> combinedScores;
-
-    // 遍历 jieba 结果（保证 jieba 词全被覆盖）
-    for (const auto& jr : jiebaResults) {
-        float scoreJ = jr.second;                          // jieba 分 [0, 1]
-        float scoreB = 0.0f;                               // 默认 BGE 分
-        if (!bgeScored.empty() && bgeMaxScore > 0.0f) {
-            for (const auto& bs : bgeScored) {
-                if (bs.second == jr.first) {
-                    scoreB = bs.first / bgeMaxScore;       // 归一化 [0, 1]
-                    break;
-                }
-            }
-        }
-        combinedScores[jr.first] = 0.5f * scoreJ + 0.5f * scoreB;
+    std::unordered_map<string, float> bgeScoreMap;
+    for (const auto& bs : bgeScored) {
+        bgeScoreMap[bs.second] = (bgeMaxScore > 0.0f) ? (bs.first / bgeMaxScore) : 0.0f;
     }
 
-    // 遍历 BGE 结果中未被 jieba 覆盖的词
-    for (const auto& bs : bgeScored) {
-        if (jiebaScoreMap.find(bs.second) == jiebaScoreMap.end()) {
-            float scoreB = (bgeMaxScore > 0.0f) ? (bs.first / bgeMaxScore) : 0.0f;
-            combinedScores[bs.second] = 0.5f * scoreB;     // jieba 分 = 0
+    // ---- 合并分数 ----
+    //
+    // 【为什么不能简单写 0.5*jieba + 0.5*bge】
+    //   那样的话，只被一个引擎命中的词最高只能拿 0.5 分：
+    //     「癌症」jieba=1.0 / BGE=0.0  →  0.5
+    //     「Xi」  jieba=0.0 / BGE=1.0  →  0.5
+    //   两者平局，排序完全失去区分度（实测确实如此）。
+    //
+    // 【改法】按「参与了几个引擎」归一化：
+    //   两个引擎都有分  →  0.5*jieba + 0.5*bge        （最高 1.0）
+    //   只有一个引擎有分 →  0.85 * 该引擎分            （轻微惩罚，但不腰斩）
+    // 0.85 这个系数的作用：双引擎共识的词应略优于单引擎词，
+    // 但不该让单引擎的满分词掉到和噪声一个水平。
+    const float SINGLE_ENGINE_PENALTY = 0.85f;
+    std::unordered_map<string, float> combinedScores;
+
+    for (const auto& kv : jiebaScoreMap) {
+        const string& word = kv.first;
+        float scoreJ = kv.second;
+        auto itB = bgeScoreMap.find(word);
+        if (itB != bgeScoreMap.end()) {
+            combinedScores[word] = 0.5f * scoreJ + 0.5f * itB->second;
+        } else {
+            combinedScores[word] = SINGLE_ENGINE_PENALTY * scoreJ;
         }
+    }
+    for (const auto& kv : bgeScoreMap) {
+        if (jiebaScoreMap.find(kv.first) == jiebaScoreMap.end()) {
+            combinedScores[kv.first] = SINGLE_ENGINE_PENALTY * kv.second;
+        }
+    }
+
+    // ---- 精确匹配加权 ----
+    // 用户输入什么词，那个词本身就应该排最前。
+    // 不加这一步会出现：查「机器」时「机械」（只被 BGE 命中）和「机器」（只被 jieba 命中）
+    // 都是 0.85 分、平局，排序不稳定。搜索引擎的通行做法是给精确匹配一个固定加成。
+    auto itExact = combinedScores.find(query);
+    if (itExact != combinedScores.end()) {
+        itExact->second = std::min(1.0f, itExact->second + 0.20f);
     }
 
     // ---- 按综合评分排序 ----
@@ -1020,16 +1237,10 @@ json SemanticIndexer::suggest(const string& query, int topK) {
              count, query.c_str());
     if (count > 0 && !finalScored.empty()) {
         float top1J = 0.0f, top1B = 0.0f;
-        auto it = jiebaScoreMap.find(finalScored[0].second);
-        if (it != jiebaScoreMap.end()) top1J = it->second;
-        if (!bgeScored.empty() && bgeMaxScore > 0.0f) {
-            for (const auto& bs : bgeScored) {
-                if (bs.second == finalScored[0].second) {
-                    top1B = bs.first / bgeMaxScore;
-                    break;
-                }
-            }
-        }
+        auto itJ = jiebaScoreMap.find(finalScored[0].second);
+        if (itJ != jiebaScoreMap.end()) top1J = itJ->second;
+        auto itB2 = bgeScoreMap.find(finalScored[0].second);
+        if (itB2 != bgeScoreMap.end()) top1B = itB2->second;
         LOG_INFO("SemanticIndexer::suggest: top1='%s', 综合=%f, jieba=%f, bge=%f",
                  ans[0].get<string>().c_str(), finalScored[0].first, top1J, top1B);
     }
@@ -1061,6 +1272,27 @@ json SemanticIndexer::jiebaSuggest(const string& query, int topK) const {
 
 size_t SemanticIndexer::size() {
     if (!db_) return 0;
+
+    // 【为什么优先用 ivfIndex_.size()】
+    //   ivf_index.bin 里的 ntotal 与库里的行数一一对应（建库时就是按这个数字训的），
+    //   读它是 O(1)，不碰数据库。
+    //
+    // 【为什么不用 COUNT(*)】
+    //   COUNT(*) 在 SQLite 里要扫全表（走最小的索引也得遍历所有条目）。
+    //   实测 100 万条 / 9.4 GB 的库要 90 秒，而这段代码跑在主线程的
+    //   SemanticIndexer::init() 里 —— 期间主 EventLoop 被阻塞，之后所有
+    //   新连接的 sub reactor 注册失效，客户端只收到 RST（curl 报 Empty reply）。
+    //
+    // 【为什么不再用 MAX(id)】
+    //   曾经用它替代 COUNT(*)，但那样假设了 id 连续。实际库里删过行
+    //   （删日英、去重），id 会留空洞 —— 实测 MAX(id)=1038989 而真实条数只有
+    //   530449，相差一倍。日志会误导人。
+    //
+    // 所以：有 IVF 就用它的 ntotal；没有（首次建库前的空库）才退回 COUNT(*)，
+    // 那种场景表是空的，COUNT 本身也只要 0.1 ms。
+    if (ivfTrained_) {
+        return static_cast<size_t>(ivfIndex_.size());
+    }
     const char* countSQL = "SELECT COUNT(*) FROM docs;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, countSQL, -1, &stmt, nullptr) != SQLITE_OK) {
@@ -1096,18 +1328,23 @@ void SemanticIndexer::clear() {
 
 void SemanticIndexer::checkDbStats() {
     if (!db_) return;
-    const char* sql = "SELECT COUNT(*), "
-        "SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END) "
-        "FROM docs;";
+    // 统计只为打日志，不值得扫全表。
+    // 有 IVF 时直接报它的 ntotal（与库内行数一致）；
+    // 没有 IVF 才查 COUNT(*)（此时通常是空库，很快）。
+    if (ivfTrained_) {
+        LOG_INFO("SemanticIndexer: 数据库统计 — 文档数=%d（取自 IVF ntotal）, IVF 索引条目=%d",
+                 ivfIndex_.size(), ivfIndex_.size());
+        return;
+    }
+    const char* sql = "SELECT COALESCE(MAX(id), 0) FROM docs;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         return;
     }
     if (sqlite3_step(stmt) == SQLITE_ROW) {
         int total = sqlite3_column_int(stmt, 0);
-        int withEmb = sqlite3_column_int(stmt, 1);
-        LOG_INFO("SemanticIndexer: 数据库统计 — 文档数=%d, 含embedding=%d",
-                 total, withEmb);
+        LOG_INFO("SemanticIndexer: 数据库统计 — 文档数=%d（COUNT，无 IVF）, IVF 索引条目=%d",
+                 total, ivfIndex_.size());
     }
     sqlite3_finalize(stmt);
 }

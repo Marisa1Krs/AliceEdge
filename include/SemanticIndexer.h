@@ -27,6 +27,8 @@
 
 #include "InferEngine.h"
 #include "IVFIndex.h"
+#include "V2Index.h"
+#include "IoUringReader.h"
 #include "DictProducer.h"
 #include "Configer.h"
 #include "sqlite3.h"
@@ -318,9 +320,22 @@ private:
 
     // ---- IVF 分堆搜索相关 ----
     IVFIndex ivfIndex_;             ///< IVF 分堆索引（K-Means 聚类）
+
+    // ---- v2 检索层（见 include/V2Index.h）----
+    // sq8Index_：全量 SQ8 码常驻内存（530k × 768 B ≈ 389 MB），粗排用
+    // vectorFile_：定长 FP32 文件，精排时按 id 算出偏移直接 pread
+    // 两者都加载成功才启用 v2 路径，否则回退到原来的「SQL 捞向量 + 逐条点积」
+    // io_uring 批量读器：精排阶段一次提交 N 个 pread 请求，
+    // 把 N 次陷入内核压成 1 次。HDD 上只省约 1 ms，换 NVMe 收益会更明显。
+    IoUringReader uringReader_;
+
+    Sq8Index   sq8Index_;
+    VectorFile vectorFile_;
+    bool       v2Ready_ = false;    ///< v2 检索层是否就绪
+    bool       useVectorFile_ = false;  ///< 精排是否读 vectors.bin（配置 useVectorFile）
     string ivfIndexPath_;           ///<  IVF 索引文件存哪
     bool ivfTrained_ = false;       ///< IVF 训练好了没（有文件就算训练好）
-    int ivfNprobe_ = 5;            ///< 搜索时看最近的几个堆（默认 5）
+    int ivfNprobe_ = 10;            ///< 搜索时看最近的几个堆（默认 5）
 
     // ---- LFU 缓存（提升 QPS） ----
     LfuCache searchCache_;          ///< 语义搜索结果缓存（find），用 LfuCache 默认容量 1000

@@ -92,3 +92,6 @@ build_bench/
 # 本地备份目录：改动前的源码快照，按日期归档，不进版本库
 # 结构：bak/<日期>/{src,include}/<原文件名>.bak_<原因>，另附 README 说明每份备份对应哪次改动
 bak/
+
+# FP32 模型（388 MB）：太大不进版本库，需要时从 BAAI/bge-base-zh-v1.5 自行导出
+model/model_fp32.onnx
