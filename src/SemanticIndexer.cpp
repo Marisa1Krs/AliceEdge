@@ -263,6 +263,53 @@ SemanticIndexer::SemanticIndexer(const string& model_path, const string& vocab_p
                         vf = itVf->second;
                     }
                     useVectorFile_ = (vf == "1" || vf == "true");
+
+                    // ---- 阶段 2：正文 + 元数据扁平文件 ----
+                    // meta 只有 50 MB，直接全量装内存；content 1 GB 装不下，按需读。
+                    {
+                        auto cfg = _conf.getConfigMap();
+                        auto getc = [&cfg](const char* k) -> std::string {
+                            auto it = cfg.find(k);
+                            return (it == cfg.end()) ? std::string() : it->second;
+                        };
+                        std::string cBin = getc("contentBinPath");
+                        std::string cIdx = getc("contentIdxPath");
+                        std::string mBin = getc("metaBinPath");
+                        std::string mIdx = getc("metaIdxPath");
+
+                        bool okC = false;
+                        bool okM = false;
+                        if (!cBin.empty() && !cIdx.empty()) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            okC = contentFile_.open(cBin, cIdx);
+                            if (okC) {
+                                double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                                LOG_INFO("SemanticIndexer: 已打开正文文件（%zu 条，%.1f GB），io_uring 按需读，加载 %.0f ms",
+                                         contentFile_.size(),
+                                         contentFile_.fileSize() / 1024.0 / 1024.0 / 1024.0, ms);
+                            } else {
+                                LOG_WARN("SemanticIndexer: 正文文件打开失败，回表继续用 SQLite");
+                            }
+                        }
+                        if (!mBin.empty() && !mIdx.empty()) {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            okM = metaStore_.load(mBin, mIdx);
+                            if (okM) {
+                                double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                                LOG_INFO("SemanticIndexer: 已加载 title/url 到内存（%zu 条，%.0f MB），耗时 %.0f ms",
+                                         metaStore_.size(),
+                                         metaStore_.bytes() / 1024.0 / 1024.0, ms);
+                            } else {
+                                LOG_WARN("SemanticIndexer: meta 加载失败，回表继续用 SQLite");
+                            }
+                        }
+                        v2ContentReady_ = okC && okM;
+                        LOG_INFO("SemanticIndexer: 回表方式 = %s",
+                                 v2ContentReady_ ? "扁平文件（io_uring 读正文 + 内存查 title/url）"
+                                                 : "SQLite（v2 内容层未就绪）");
+                    }
                     LOG_INFO("SemanticIndexer: 精排方式 = %s",
                              useVectorFile_ ? "读 vectors.bin 做 FP32 重算"
                                             : "直接用 SQ8 近似分（省 1.6 GB 页缓存）");
@@ -797,8 +844,63 @@ json SemanticIndexer::find(const string& query, int topK) {
 
     const auto tSort = std::chrono::steady_clock::now();
 
-    // ---- 5. 第二阶段 SQL：只取前 topK 篇的完整数据 (title, url, content) ----
-    // 避免加载所有候选文档的大段 content
+    // ---- 5. 第二阶段：取前 topK 篇的完整数据 (title, url, content) ----
+    //
+    // 两条路：
+    //   v2   ：正文走 io_uring 变长批量读（1 GB 装不下内存），
+    //          title/url 从 50 MB 的内存表查（能进内存就不该走磁盘）
+    //   旧路 ：一条 SQL 把三列一起捞回来
+    if (v2ContentReady_ && nReturn > 0) {
+        std::vector<int> fetchIds;
+        fetchIds.reserve(static_cast<size_t>(nReturn));
+        for (int i = 0; i < nReturn; ++i) {
+            fetchIds.push_back(scoredIds[i].second);
+        }
+
+        std::vector<std::string> contents;
+        const auto tC0 = std::chrono::steady_clock::now();
+        if (contentFile_.readMany(fetchIds, contents, &uringReader_)) {
+            const auto tPhase2v2 = std::chrono::steady_clock::now();
+            for (int i = 0; i < nReturn; ++i) {
+                std::string title;
+                std::string url;
+                metaStore_.get(fetchIds[i], title, url);
+                json item;
+                item["title"]      = title;
+                item["url"]        = url;
+                item["content"]    = contents[i];
+                item["similarity"] = scoredIds[i].first;
+                item["docId"]      = fetchIds[i];
+                ans.push_back(std::move(item));
+            }
+            double msFetch = std::chrono::duration<double, std::milli>(tPhase2v2 - tC0).count();
+            LOG_INFO("SemanticIndexer: 回表走 v2 扁平文件 —— %d 条正文 %.2f ms（io_uring %s）",
+                     nReturn, msFetch, uringReader_.isReady() ? "开" : "关");
+
+            // 写入缓存的逻辑在函数末尾统一处理，这里直接跳到收尾
+            {
+                const auto tEnd = std::chrono::steady_clock::now();
+                LOG_INFO("TIMING query='%s' topK=%d | encode=%.3f phase1_sql=%.3f dot=%.3f "
+                         "sort=%.3f phase2_sql=%.3f json=%.3f total=%.3f ms",
+                         query.c_str(), topK,
+                         msSince(tFind0, tEnc),
+                         msSince(tEnc, tPhase1),
+                         msSince(tPhase1, tDot),
+                         msSince(tDot, tSort),
+                         msSince(tSort, tPhase2v2),   // phase2_sql：取正文
+                         msSince(tPhase2v2, tEnd),    // json：组装
+                         msSince(tFind0, tEnd));
+            }
+            LOG_INFO("SemanticIndexer: 搜索 '%s' 返回 %d 条结果 (topK=%d, 模式=%s+v2内容)，最像的分数=%f",
+                     query.c_str(), nReturn, topK,
+                     ivfTrained_ ? "IVF加速" : "全表扫描",
+                     nReturn > 0 ? scoredIds[0].first : 0.0);
+            searchCache_.put(cacheKey, ans);
+            return ans;
+        }
+        LOG_WARN("SemanticIndexer: v2 正文读取失败，本次回退 SQLite 回表");
+    }
+
     std::string phase2SQL = "SELECT id, title, url, content FROM docs"
                             " WHERE id IN (";
     for (int i = 0; i < nReturn; ++i) {

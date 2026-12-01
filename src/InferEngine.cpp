@@ -125,9 +125,7 @@ BertInferEngine::BertInferEngine(const std::string& model_path, const std::strin
     // ---- 7. 预分配输入缓冲区 ----
     // 这里一次性按「最大长度」预留，之后每次推理只改写前 inferLen 个元素。
     // 好处：每个请求都不再 new/delete，避免内存分配抖动。
-    inputIdsBuf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
-    attnMaskBuf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
-    tokenTypeBuf_.assign(BERT_MAX_SEQ_LEN, static_cast<int64_t>(0));
+    // 输入缓冲区已改为 encodeSingle() 内的局部变量，这里无需预分配
 }
 
 // ============================================================
@@ -249,18 +247,23 @@ size_t BertInferEngine::computeInferLen(size_t realLen) const
  */
 void BertInferEngine::fillInputTensors(const std::vector<size_t>& tokenIds,
                                         size_t realLen,
-                                        size_t inferLen)
+                                        size_t inferLen,
+                                        std::vector<int64_t>& outIds,
+                                        std::vector<int64_t>& outMask,
+                                        std::vector<int64_t>& outTypes)
 {
     // 逐位填充：前 realLen 个位置放真词，后面 inferLen - realLen 个位置放 [PAD]
+    // 缓冲区由调用方提供（每次调用局部创建），实例不再持有共享缓冲，
+    // 因此多个线程同时 encode() 不会互相踩数据。
     for (size_t i = 0; i < inferLen; ++i) {
         if (i < realLen) {
-            inputIdsBuf_[i] = static_cast<int64_t>(tokenIds[i]);
-            attnMaskBuf_[i] = 1;
+            outIds[i] = static_cast<int64_t>(tokenIds[i]);
+            outMask[i] = 1;
         } else {
-            inputIdsBuf_[i] = 0;   // 0 = [PAD]
-            attnMaskBuf_[i] = 0;   // 0 = 不参与注意力
+            outIds[i] = 0;   // 0 = [PAD]
+            outMask[i] = 0;  // 0 = 不参与注意力
         }
-        tokenTypeBuf_[i] = 0;      // 单句任务恒为 0
+        outTypes[i] = 0;     // 单句任务恒为 0
     }
 }
 
@@ -269,9 +272,10 @@ void BertInferEngine::fillInputTensors(const std::vector<size_t>& tokenIds,
  */
 std::vector<float> BertInferEngine::encodeSingle(const std::string& text)
 {
-    // 加锁：OrtSession::Run() 和下面三个共享缓冲区都不是线程安全的。
-    // 加锁之后多线程调用不会崩，但会排队；要真并发请每线程一个引擎实例。
-    std::lock_guard<std::mutex> lock(inferMutex_);
+    // 【不再加锁】
+    //   原来这里有一把全局锁，把整个「分词 → 推理 → 池化 → 归一化」串行化，
+    //   8 核机器只能跑到 2.7 核（单次推理 intra_op=2 线程，一次只跑一个请求）。
+    //   现在输入缓冲区改成下面的局部变量，Run() 又本身线程安全，锁就去掉了。
 
     // ------------------------------------------------------------------
     // 第 1 步：分词
@@ -307,7 +311,12 @@ std::vector<float> BertInferEngine::encodeSingle(const std::string& text)
     // ------------------------------------------------------------------
     // 第 4 步：填输入缓冲区
     // ------------------------------------------------------------------
-    fillInputTensors(tokenIds, realLen, inferLen);
+    // 本次调用独占的三个输入缓冲区（不再使用实例成员）
+    std::vector<int64_t> inputIdsBuf_(inferLen, 0);
+    std::vector<int64_t> attnMaskBuf_(inferLen, 0);
+    std::vector<int64_t> tokenTypeBuf_(inferLen, 0);
+    fillInputTensors(tokenIds, realLen, inferLen,
+                     inputIdsBuf_, attnMaskBuf_, tokenTypeBuf_);
 
     // ------------------------------------------------------------------
     // 第 5 步：按 inferLen 构造三个输入张量

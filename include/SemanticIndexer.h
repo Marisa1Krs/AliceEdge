@@ -29,6 +29,7 @@
 #include "IVFIndex.h"
 #include "V2Index.h"
 #include "IoUringReader.h"
+#include "V2Content.h"
 #include "DictProducer.h"
 #include "Configer.h"
 #include "sqlite3.h"
@@ -328,6 +329,13 @@ private:
     // io_uring 批量读器：精排阶段一次提交 N 个 pread 请求，
     // 把 N 次陷入内核压成 1 次。HDD 上只省约 1 ms，换 NVMe 收益会更明显。
     IoUringReader uringReader_;
+
+    // 阶段 2：正文与元数据从 SQLite 搬到扁平文件
+    //   contentFile_ : 正文 1 GB，io_uring 按需变长读
+    //   metaStore_   : title + url 50 MB，全量装内存（能进内存的数据不该走磁盘）
+    v2::ContentFile contentFile_;
+    v2::MetaStore   metaStore_;
+    bool            v2ContentReady_ = false;
 
     Sq8Index   sq8Index_;
     VectorFile vectorFile_;

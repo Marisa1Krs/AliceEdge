@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,7 @@ public:
 
         // ---- SQ 环 ----
         const size_t sqRingSz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        sqRingMapSz_ = sqRingSz;
         sqRing_ = static_cast<unsigned char*>(
             ::mmap(nullptr, sqRingSz, PROT_READ | PROT_WRITE,
                    MAP_SHARED | MAP_POPULATE, ringFd_, IORING_OFF_SQ_RING));
@@ -86,6 +88,7 @@ public:
 
         // ---- CQ 环 ----
         const size_t cqRingSz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+        cqRingMapSz_ = cqRingSz;
         cqRing_ = static_cast<unsigned char*>(
             ::mmap(nullptr, cqRingSz, PROT_READ | PROT_WRITE,
                    MAP_SHARED | MAP_POPULATE, ringFd_, IORING_OFF_CQ_RING));
@@ -101,6 +104,7 @@ public:
 
         // ---- SQE 数组 ----
         const size_t sqesSz = p.sq_entries * sizeof(struct io_uring_sqe);
+        sqesMapSz_ = sqesSz;
         sqes_ = static_cast<struct io_uring_sqe*>(
             ::mmap(nullptr, sqesSz, PROT_READ | PROT_WRITE,
                    MAP_SHARED | MAP_POPULATE, ringFd_, IORING_OFF_SQES));
@@ -128,6 +132,12 @@ public:
         if (!ready_) {
             return false;
         }
+        // 【必须串行化】
+        //   io_uring 的提交队列 / 完成队列是「单生产者单消费者」结构，
+        //   多个线程同时往同一个环里塞 SQE 会把 head/tail 与 sq_array 写乱，
+        //   表现为进程直接段错误（实测 4 个 worker 并发时必崩）。
+        //   要真正并行只能每线程一个环，代价是每环各占一份内核资源。
+        std::lock_guard<std::mutex> ringLock(ringMutex_);
         const size_t n = offsets.size();
         out.resize(n * (bytesPerItem / sizeof(float)));
         if (n == 0) {
@@ -145,7 +155,125 @@ public:
         return true;
     }
 
+    /**
+     * @brief 变长批量读：每条的读长度和目标缓冲位置都可以不同
+     *
+     * 正文记录是变长的（几十字节到上万字节），固定长度接口用不了。
+     * 调用方先算好每条的 (文件偏移, 长度, 缓冲内偏移)，一次提交完。
+     *
+     * @param fileOffsets 每条在文件里的起始偏移
+     * @param lengths     每条要读多少字节
+     * @param bufOffsets  每条写到 buffer 的哪个位置
+     * @param buffer      输出缓冲（调用方预分配足够大）
+     */
+    bool readBatchInto(const std::vector<off_t>& fileOffsets,
+                       const std::vector<uint32_t>& lengths,
+                       const std::vector<size_t>& bufOffsets,
+                       std::vector<char>& buffer)
+    {
+        if (!ready_) {
+            return false;
+        }
+        // 同 readBatch：环不可重入，多线程必须串行
+        std::lock_guard<std::mutex> ringLock(ringMutex_);
+        const size_t n = fileOffsets.size();
+        if (n == 0) {
+            return true;
+        }
+        if (lengths.size() != n || bufOffsets.size() != n) {
+            return false;
+        }
+
+        size_t done = 0;
+        while (done < n) {
+            const size_t batch = std::min(static_cast<size_t>(depth_), n - done);
+            if (!submitAndWaitInto(fileOffsets, lengths, bufOffsets, buffer, done, batch)) {
+                return false;
+            }
+            done += batch;
+        }
+        return true;
+    }
+
 private:
+    /** @brief 变长版本的「提交 + 等待」 */
+    bool submitAndWaitInto(const std::vector<off_t>& fileOffsets,
+                           const std::vector<uint32_t>& lengths,
+                           const std::vector<size_t>& bufOffsets,
+                           std::vector<char>& buffer,
+                           size_t base,
+                           size_t count)
+    {
+        // 【提交前必须先确认 SQ 环有空间】
+        //   tail 只是「写了多少」，内核消费到哪由 sq_head 决定。
+        //   可用槽位 = entries - (tail - head)。不检查就累加 tail，
+        //   会覆盖内核还没读走的 SQE，直接段错误（这就是之前崩溃的原因）。
+        unsigned head = *sqHead_;
+        unsigned tail = *sqTail_;
+        unsigned space = *sqEntries_ - (tail - head);
+        if (count > space) {
+            // 先把已排队的提交掉，让内核消费
+            ::syscall(__NR_io_uring_enter, ringFd_, tail - head, 0, 0, nullptr, 0);
+            head = *sqHead_;
+            tail = *sqTail_;
+            space = *sqEntries_ - (tail - head);
+            if (count > space) {
+                std::fprintf(stderr, "[IoUring] SQ 空间不足: 需要 %zu 可用 %u\n",
+                             count, space);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const size_t k = base + i;
+            const unsigned idx = tail & *sqMask_;
+            struct io_uring_sqe* sqe = &sqes_[idx];
+            std::memset(sqe, 0, sizeof(*sqe));
+            sqe->opcode    = IORING_OP_READ;
+            sqe->fd        = fd_;
+            sqe->off       = fileOffsets[k];
+            sqe->addr      = reinterpret_cast<uint64_t>(buffer.data() + bufOffsets[k]);
+            sqe->len       = lengths[k];
+            sqe->user_data = static_cast<uint64_t>(k);
+            sqArray_[idx]  = idx;
+            ++tail;
+        }
+        *sqTail_ = tail;
+
+        int ret = static_cast<int>(::syscall(__NR_io_uring_enter, ringFd_,
+                                             static_cast<unsigned>(count), 0,
+                                             IORING_ENTER_GETEVENTS, nullptr, 0));
+        if (ret < 0) {
+            std::fprintf(stderr, "[IoUring] enter 失败: %s\n", std::strerror(errno));
+            return false;
+        }
+
+        size_t reaped = 0;
+        while (reaped < count) {
+            unsigned head = *cqHead_;
+            if (head == *cqTail_) {
+                int r2 = static_cast<int>(::syscall(__NR_io_uring_enter, ringFd_,
+                                                    0, 0, IORING_ENTER_GETEVENTS,
+                                                    nullptr, 0));
+                if (r2 < 0) {
+                    std::fprintf(stderr, "[IoUring] 等待完成失败: %s\n", std::strerror(errno));
+                    return false;
+                }
+                continue;
+            }
+            while (head != *cqTail_) {
+                const struct io_uring_cqe* cqe = &cqes_[head & *cqMask_];
+                if (cqe->res < 0) {
+                    std::fprintf(stderr, "[IoUring] 读失败 res=%d\n", cqe->res);
+                    return false;
+                }
+                ++reaped;
+                ++head;
+            }
+            *cqHead_ = head;
+        }
+        return true;
+    }
+
     /**
      * @brief 提交一批读请求并等待全部完成
      * @param base  这一批在 offsets/out 里的起始下标
@@ -157,7 +285,20 @@ private:
                        size_t base,
                        size_t count)
     {
+        unsigned head = *sqHead_;
         unsigned tail = *sqTail_;
+        unsigned space = *sqEntries_ - (tail - head);
+        if (count > space) {
+            ::syscall(__NR_io_uring_enter, ringFd_, tail - head, 0, 0, nullptr, 0);
+            head = *sqHead_;
+            tail = *sqTail_;
+            space = *sqEntries_ - (tail - head);
+            if (count > space) {
+                std::fprintf(stderr, "[IoUring] SQ 空间不足: 需要 %zu 可用 %u\n",
+                             count, space);
+                return false;
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
             const unsigned idx = tail & *sqMask_;
             struct io_uring_sqe* sqe = &sqes_[idx];
@@ -216,16 +357,15 @@ private:
     void teardown()
     {
         if (sqes_ && sqes_ != MAP_FAILED) {
-            ::munmap(sqes_, (*sqEntries_) * sizeof(struct io_uring_sqe));
+            ::munmap(sqes_, sqesMapSz_);
             sqes_ = nullptr;
         }
         if (cqRing_ && cqRing_ != MAP_FAILED) {
-            ::munmap(cqRing_, (*cqEntries_) * sizeof(struct io_uring_cqe)
-                              + 64 * 1024);
+            ::munmap(cqRing_, cqRingMapSz_);
             cqRing_ = nullptr;
         }
         if (sqRing_ && sqRing_ != MAP_FAILED) {
-            ::munmap(sqRing_, 64 * 1024);
+            ::munmap(sqRing_, sqRingMapSz_);
             sqRing_ = nullptr;
         }
         if (ringFd_ >= 0) {
@@ -242,11 +382,15 @@ private:
     int fd_ = -1;
     int ringFd_ = -1;
     bool ready_ = false;
+    mutable std::mutex ringMutex_;   ///< 保护 SQ/CQ 环（单生产者模型，不可并发提交）
     unsigned depth_ = 0;
 
     unsigned char* sqRing_ = nullptr;
     unsigned char* cqRing_ = nullptr;
     struct io_uring_sqe* sqes_ = nullptr;
+    size_t sqRingMapSz_ = 0;    ///< 实际 mmap 的 SQ 环字节数
+    size_t cqRingMapSz_ = 0;    ///< 实际 mmap 的 CQ 环字节数
+    size_t sqesMapSz_ = 0;      ///< 实际 mmap 的 SQE 数组字节数
 
     unsigned* sqHead_ = nullptr;
     unsigned* sqTail_ = nullptr;

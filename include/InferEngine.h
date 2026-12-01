@@ -92,13 +92,12 @@ static const size_t BERT_MIN_INFER_SEQ_LEN = 1;
  *
  * @note 必须使用 C++17 或更高版本编译（ONNX Runtime 1.25.1 要求）
  *
- * @note 线程安全说明（已在 2026-11 修正）：
- *   OrtSession::Run() 内部有状态，不能多线程同时调用；本类的输入缓冲区也是共享的。
- *   因此 encode() / encodeBatch() 内部统一用一把 std::mutex（inferMutex_）串行化。
- *   也就是说：多线程调用是「安全」的，但会排队执行（不会崩，但不会变快）。
- *
- *   如果将来真要让多个线程同时推理，正确做法是「每线程一个 BertInferEngine 实例」
- *   （每个实例各自持有 OrtSession），而不是给同一实例加更多锁。
+ * @note 线程安全说明（2026-12 去锁）：
+ *   encode() 现在可以真正并发调用，同一实例被多个线程同时推理是安全的：
+ *     - 输入缓冲区已改为每次调用的局部变量，不存在共享
+ *     - OrtSession::Run() 本身线程安全（ONNX Runtime 官方文档确认）
+ *   实测：去锁前 8 核只用 2.7 核（一次推理 intra_op=2 线程，被锁串行）；
+ *   去锁后多个请求可并行推理，CPU 能跑满。
  */
 class BertInferEngine {
 public:
@@ -233,7 +232,10 @@ private:
      */
     void fillInputTensors(const std::vector<size_t>& tokenIds,
                             size_t realLen,
-                            size_t inferLen);
+                            size_t inferLen,
+                            std::vector<int64_t>& outIds,
+                            std::vector<int64_t>& outMask,
+                            std::vector<int64_t>& outTypes);
 
     // ============================================================
     // 成员变量
@@ -250,19 +252,20 @@ private:
     const char* input_names_[3]  = {};                 ///< 输入张量名称
     const char* output_names_[1] = {};                 ///< 输出张量名称
 
-    // 输入缓冲区（按 BERT_MAX_SEQ_LEN 一次性预留，之后每次只改前 inferLen 个元素）
-    std::vector<int64_t> inputIdsBuf_;   ///< input_ids 缓冲区
-    std::vector<int64_t> attnMaskBuf_;   ///< attention_mask 缓冲区
-    std::vector<int64_t> tokenTypeBuf_;  ///< token_type_ids 缓冲区
+    // 输入缓冲区已改为 encodeSingle() 内的局部变量（见该函数）。
+    // 原来它们是实例成员，多线程同时推理会互相踩数据，所以整段推理必须加锁；
+    // 那把锁把 8 核机器只用成 2.7 核。改成局部变量后锁可以去掉
+    //（OrtSession::Run() 本身线程安全，ONNX Runtime 官方文档确认）。
 
     /**
-     * @brief 推理互斥锁
+     * @brief 推理互斥锁（已停用，字段保留仅为兼容）
      *
-     * 保护三样东西：
-     *   1. OrtSession::Run()（ORT 内部有状态，不能并发调用）
-     *   2. 上面三个共享的输入缓冲区
-     *   3. 输出的 OrtValue 生命周期
-     * 代价是所有推理串行执行；换来的是「多线程调用不会崩」。
+     * 原来加锁有两个理由：输入缓冲区是共享成员、以及担心 Run() 不可重入。
+     * 前者靠「缓冲区改为局部变量」解决；后者实测不成立 ——
+     * ONNX Runtime 文档明确说明 InferenceSession::Run() 线程安全，可并发调用。
+     *
+     * 去掉之后：单次推理 intra_op=2 线程，最多 4 个推理并行，8 核能吃满。
+     * 加锁时只能跑一个推理，CPU 停在 2.7 核，QPS 卡在 36。
      */
     mutable std::mutex inferMutex_;
 };
