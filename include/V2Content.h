@@ -41,7 +41,6 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-#include "IoUringReader.h"
 
 namespace v2 {
 
@@ -117,27 +116,6 @@ constexpr size_t CONTENT_HEADER = 4096;
 inline bool readMagicOk(const unsigned char* hdr, const char* magic, size_t len)
 {
     return std::memcmp(hdr, magic, len) == 0;
-}
-
-// ============================================================
-// 在 io_uring 上做「变长批量读」
-//
-// IoUringReader::readBatch 只支持每条等长；正文是变长的，所以单独加一个。
-// ============================================================
-inline bool readBatchVariable(IoUringReader& ring,
-                              const std::vector<off_t>& fileOffsets,
-                              const std::vector<uint32_t>& lengths,
-                              const std::vector<size_t>& bufOffsets,
-                              std::vector<char>& buffer)
-{
-    const size_t n = fileOffsets.size();
-    if (n == 0) {
-        return true;
-    }
-    if (lengths.size() != n || bufOffsets.size() != n) {
-        return false;
-    }
-    return ring.readBatchInto(fileOffsets, lengths, bufOffsets, buffer);
 }
 
 // ============================================================
@@ -224,14 +202,17 @@ public:
     }
 
     /**
-     * @brief 批量读正文（优先 io_uring，不可用时退回 pread）
-     * @param ids    1-based 文档 id
-     * @param out    输出正文（不含 4 字节长度头）
-     * @param ring   io_uring 读器，可为 nullptr（那就走 pread）
+     * @brief 批量读正文
+     *
+     * 用 pread 逐条读。这里刻意不用 io_uring —— 200 条正文约 400 KB，
+     * 全在页缓存时 io_uring 的每请求开销反而是纯损失（实测慢 48%）。
+     * io_uring 留给分片场景（上万条散落随机读），见 ShardedIndex.h。
+     *
+     * @param ids 1-based 文档 id
+     * @param out 输出正文（不含 4 字节长度头）
      */
     bool readMany(const std::vector<int>& ids,
-                  std::vector<std::string>& out,
-                  IoUringReader* ring) const
+                  std::vector<std::string>& out) const
     {
         const size_t n = ids.size();
         out.assign(n, std::string());
@@ -264,17 +245,10 @@ public:
         }
 
         std::vector<char> buf(total);
-        bool ok = false;
-        if (ring != nullptr && ring->isReady()) {
-            ok = ring->readBatchInto(fileOffsets, lengths, bufOffsets, buf);
-        }
-        if (!ok) {
-            // 回退：逐条 pread
-            for (size_t k = 0; k < n; ++k) {
-                ssize_t got = ::pread(fd_, &buf[bufOffsets[k]], lengths[k], fileOffsets[k]);
-                if (got != static_cast<ssize_t>(lengths[k])) {
-                    return false;
-                }
+        for (size_t k = 0; k < n; ++k) {
+            const ssize_t got = ::pread(fd_, &buf[bufOffsets[k]], lengths[k], fileOffsets[k]);
+            if (got != static_cast<ssize_t>(lengths[k])) {
+                return false;
             }
         }
 

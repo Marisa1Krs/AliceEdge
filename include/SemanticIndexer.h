@@ -27,8 +27,7 @@
 
 #include "InferEngine.h"
 #include "IVFIndex.h"
-#include "V2Index.h"
-#include "IoUringReader.h"
+#include "Sq8Index.h"
 #include "V2Content.h"
 #include "ShardedIndex.h"
 #include "DictProducer.h"
@@ -323,25 +322,21 @@ private:
     // ---- IVF 分堆搜索相关 ----
     IVFIndex ivfIndex_;             ///< IVF 分堆索引（K-Means 聚类）
 
-    // ---- v2 检索层（见 include/V2Index.h）----
-    // sq8Index_：全量 SQ8 码常驻内存（530k × 768 B ≈ 389 MB），粗排用
-    // vectorFile_：定长 FP32 文件，精排时按 id 算出偏移直接 pread
-    // 两者都加载成功才启用 v2 路径，否则回退到原来的「SQL 捞向量 + 逐条点积」
-    // io_uring 批量读器：精排阶段一次提交 N 个 pread 请求，
-    // 把 N 次陷入内核压成 1 次。HDD 上只省约 1 ms，换 NVMe 收益会更明显。
-    IoUringReader uringReader_;
+    // ---- SQ8 粗排索引（见 include/Sq8Index.h）----
+    // 全量 uint8 码常驻内存（530k × 768 B ≈ 389 MB）。
+    // 加载成功即启用 v2 路径，否则回退到「SQL 捞 FP32 向量 + 逐条点积」。
+    //
+    // 注：曾经还有一条「读 vectors.bin 做 FP32 精排」的路径，实测它的精度提升为零
+    // （SQ8 与 FP32 的 top-10 完全一致），却要占 1.6 GB 页缓存把回表挤慢一倍，已删除。
+    Sq8Index sq8Index_;
+    bool     v2Ready_ = false;      ///< v2 检索层是否就绪
 
-    // 阶段 2：正文与元数据从 SQLite 搬到扁平文件
-    //   contentFile_ : 正文 1 GB，io_uring 按需变长读
+    // ---- 扁平文件回表（见 include/V2Content.h）----
+    //   contentFile_ : 正文 1 GB，装不下内存，按需读
     //   metaStore_   : title + url 50 MB，全量装内存（能进内存的数据不该走磁盘）
     v2::ContentFile contentFile_;
     v2::MetaStore   metaStore_;
     bool            v2ContentReady_ = false;
-
-    Sq8Index   sq8Index_;
-    VectorFile vectorFile_;
-    bool       v2Ready_ = false;    ///< v2 检索层是否就绪
-    bool       useVectorFile_ = false;  ///< 精排是否读 vectors.bin（配置 useVectorFile）
 
     // ---- 分片检索层（见 include/ShardedIndex.h）----
     // 单库时码 389 MB 全常驻内存，查询零 IO，io_uring 是负优化。

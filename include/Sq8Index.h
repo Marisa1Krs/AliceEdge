@@ -1,24 +1,37 @@
 /**
- * @file V2Index.h
- * @brief v2 检索层的两个组件：SQ8 粗排索引 + 定长向量文件
+ * @file Sq8Index.h
+ * @brief SQ8 量化粗排索引：把向量压成 uint8 码常驻内存，用整数乘加算近似点积
  *
- * 【为什么要拆成两个】
- *   检索分两步，对数据的要求完全不同：
+ * 【为什么需要它】
+ *   单库 530,449 条 FP32 向量是 1.6 GB，远超 CPU 的 L3 缓存（通常 8~32 MB）。
+ *   逐条算点积时，瓶颈不是算力而是内存带宽 —— 实测 8,850 条候选要 52 ms。
  *
- *     粗排：候选可能上千条，要扫得快 → 数据必须小、必须在内存
- *           → SQ8 码（768 B/条，全量常驻 389 MB），整数运算
+ *   把向量量化成 uint8 后：
+ *     1.6 GB  →  389 MB，四分之一
+ *     单条 3072 B → 768 B，一次查询的工作集从 27 MB 降到 6.8 MB
+ *     能塞进 L3，点积从 52 ms 降到 1.8 ms
  *
- *     精排：只剩 top-K（200 条），要算得准 → 数据必须完整精度
- *           → vectors.bin 定长数组，按偏移直接 pread，不走 B 树
+ * 【精度代价】
+ *   重建向量与原 FP32 向量的余弦 0.99997，平均绝对误差 0.000287。
+ *   全库对比 top-10 完全一致 —— 排序结果不变，所以不需要再读回 FP32 精排。
  *
- * 【为什么定长数组能"直接定位"】
- *   vectors.bin 是 [4KB 头][第0条 3072B][第1条 3072B]...
- *   所以第 i 条的偏移 = 4096 + i * 3072，一次乘法。
- *   SQLite 做不到这一点：它的行是变长的（title/content 长度不一、可能溢出到额外页），
- *   第 i 行的位置算不出来，只能从 B+ 树根往下走几层页再解行格式。
+ * 【量化方式】
+ *   逐维线性量化：code = round((x - min[d]) / scale[d])，scale[d] = (max[d]-min[d])/255。
+ *   逐维而不是全局，是因为 BERT 输出的每个维度值域差异很大（有的维集中在 ±0.1，
+ *   有的维能到 0.74），全局量化会把小值域的维度压成常数。
+ *
+ * 【文件格式】（小端，4096 字节头）
+ *   [0..8)     magic "AESQ8\0\0\0"
+ *   [8..12)    version
+ *   [12..16)   dim
+ *   [16..20)   count
+ *   [20..24)   scales_offset (= 4096)
+ *   [24..28)   codes_offset (= 4096 + dim*8)
+ *   [4096 .. 4096+dim*8)   每维 (float min, float scale)
+ *   [codes_offset + i*dim) 第 i 条的 uint8 码
  */
-#ifndef V2_INDEX_H
-#define V2_INDEX_H
+#ifndef SQ8_INDEX_H
+#define SQ8_INDEX_H
 
 #include <algorithm>
 #include <cstdint>
@@ -27,9 +40,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 // ============================================================
 // SQ8 粗排索引
@@ -193,94 +203,6 @@ private:
     std::vector<float> mins_;
     std::vector<float> scales_;
     std::vector<uint8_t> codes_;
-};
-
-// ============================================================
-// 定长向量文件（精排用）
-//
-// 文件格式：
-//   [0..8)    magic "AEVEC2\0\0"
-//   [8..12)   version
-//   [12..16)  dim
-//   [16..20)  count
-//   [4096 + i*3072) 第 i 条 FP32 向量（i 从 0 开始，对应 id = i+1）
-// ============================================================
-class VectorFile {
-public:
-    ~VectorFile()
-    {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-    }
-
-    bool open(const std::string& path)
-    {
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) {
-            std::fprintf(stderr, "[VectorFile] 打不开 %s\n", path.c_str());
-            return false;
-        }
-        unsigned char hdr[4096];
-        if (::pread(fd_, hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) {
-            return false;
-        }
-        if (std::memcmp(hdr, "AEVEC2", 6) != 0) {
-            std::fprintf(stderr, "[VectorFile] magic 不匹配\n");
-            return false;
-        }
-        int32_t count = 0;
-        std::memcpy(&dim_, hdr + 12, 4);
-        std::memcpy(&count, hdr + 16, 4);
-        n_ = static_cast<size_t>(count);
-        return dim_ > 0 && n_ > 0;
-    }
-
-    int dim() const { return dim_; }
-    size_t size() const { return n_; }
-    bool isOpen() const { return fd_ >= 0; }
-
-    /** 第 i 条向量在文件里的偏移：一次乘法，不需要任何索引 */
-    off_t offsetOf(size_t i) const
-    {
-        return static_cast<off_t>(4096) + static_cast<off_t>(i) * 3072;
-    }
-
-    /** @brief 读第 i 条（0-based）的 FP32 向量到 out（长度 >= dim） */
-    bool readVector(size_t i, float* out) const
-    {
-        if (fd_ < 0 || i >= n_) {
-            return false;
-        }
-        const size_t bytes = static_cast<size_t>(dim_) * sizeof(float);
-        ssize_t got = ::pread(fd_, out, bytes, offsetOf(i));
-        return got == static_cast<ssize_t>(bytes);
-    }
-
-    /**
-     * @brief 批量读多条（顺序 pread）
-     *
-     * 这里是同步循环 pread，每条约 2~4 µs 系统调用开销。
-     * 200 条大约 0.5 ms —— 已经比原来「从 SQLite 捞 600 条」的 20 ms 快 40 倍。
-     * io_uring 版本可以把这 200 次合并成一次提交，但对整体 65 ms 来说只值零点几毫秒，
-     * 所以先留这个简单实现，作为后续可选项。
-     */
-    bool readVectors(const std::vector<int>& rows, std::vector<float>& out) const
-    {
-        const size_t D = static_cast<size_t>(dim_);
-        out.resize(rows.size() * D);
-        for (size_t k = 0; k < rows.size(); ++k) {
-            if (!readVector(static_cast<size_t>(rows[k]), &out[k * D])) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-private:
-    int fd_ = -1;
-    int dim_ = 0;
-    size_t n_ = 0;
 };
 
 #endif
